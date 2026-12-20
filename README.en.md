@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><img src="https://img.shields.io/github/v/release/vladimirdeynichenko/pometka?label=release&color=e11d48" alt="Release"></a>
   <a href="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml"><img src="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml/badge.svg" alt="Build"></a>
-  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux-555?logo=rust&logoColor=white" alt="Windows · Linux">
+  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-555?logo=rust&logoColor=white" alt="Windows · macOS · Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-2ea44f" alt="License MPL-2.0"></a>
 </p>
 
@@ -13,12 +13,12 @@
   <a href="README.md">Русский</a> · <b>English</b>
 </p>
 
-**Pometka** is a screenshot tool. Press Print Screen, select an area on any monitor,
+**Pometka** is a screenshot tool. Press Print Screen (⌘⇧2 on a Mac), select an area on any monitor,
 add arrows, boxes, text or blur, and copy the result to the clipboard or save it to a file.
 
 Screenshots are taken at the screen's physical resolution, so text stays sharp on 4K
-monitors with 150–200 % scaling. Pometka is written in Rust and ships as a single file
-(about 7 MB on Windows and 15 MB on Linux), with no browser engine and no background services.
+monitors and Retina displays. Pometka runs on Windows, macOS and Linux, is written in Rust
+and ships as a single file with no browser engine and no background services.
 
 <p align="center">
   <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><b>⬇ Download Pometka</b></a>
@@ -70,6 +70,17 @@ Pometka is installed into `~/.local` for the current user; to remove it, run `./
 
 Pometka needs the OpenGL and xkbcommon libraries, which any distribution with a desktop environment already has.
 
+### macOS 11 and later
+Download `Pometka-<version>-macos.dmg` (Apple Silicon and Intel) and drag Pometka to Applications.
+The app is not notarized by Apple yet, so open it the first time with right-click → Open
+(or System Settings → Privacy & Security → Open Anyway).
+
+- Once started, Pometka lives in the **menu bar**. Take a screenshot with **⌘⇧2** or from the menu; the menu also turns on launch at login.
+- On the first capture macOS asks for **Screen Recording** permission: enable Pometka in System Settings
+  (Privacy & Security → Screen & System Audio Recording) and take the screenshot again.
+- The display under the cursor is captured. Shortcuts are the same, with ⌘ instead of Ctrl.
+- From a terminal: `/Applications/Pometka.app/Contents/MacOS/pometka -f image.png`.
+
 ## Keys
 
 | Tool | Key | | Action | Keys |
@@ -96,7 +107,7 @@ pometka                     capture the screen and select an area
 pometka -f image.png        open a file in the editor (-f - reads stdin)
 pometka -o PATTERN          file name for Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
 pometka --delay 3           capture after 3 seconds
-pometka --tray              background mode with the Print Screen key
+pometka --tray              background mode: Print Screen, ⌘⇧2 on a Mac
 pometka --quit-tray         stop background mode
 ```
 
@@ -110,6 +121,7 @@ cargo build --release
 
 - **Windows installer** (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)): `powershell -File installer\build.ps1`, output in `dist\`.
 - **Linux archive**: `bash scripts/linux/package.sh`, output in `dist/`.
+- **Pometka.app and .dmg** (on a Mac with Xcode Command Line Tools): `bash scripts/macos/bundle.sh`, output in `dist/`.
 - **README screenshots and banners** are rendered by the scripts in `scripts/docs` from a synthetic picture; no real screen is captured.
 
 ## License

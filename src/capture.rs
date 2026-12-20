@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Захват экрана и работа с окном оверлея (Windows; Linux — в linux.rs).
+//! Захват экрана и работа с окном оверлея (Windows; Linux и macOS — в linux.rs и macos.rs).
 //!
 //! Процесс заранее объявляется Per-Monitor-DPI-aware v2: тогда все координаты
 //! и снимок — в физических пикселях (иначе Windows отдаёт картинку, уменьшенную
@@ -150,9 +150,14 @@ pub fn capture_desktop() -> Result<Desktop, String> {
     crate::linux::capture_desktop()
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
 pub fn capture_desktop() -> Result<Desktop, String> {
-    Err("захват экрана пока есть только на Windows; передайте файл: pometka -f файл.png".into())
+    crate::macos::capture_desktop()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn capture_desktop() -> Result<Desktop, String> {
+    Err("захват экрана на этой системе не поддерживается; передайте файл: pometka -f файл.png".into())
 }
 
 /// Ставит окно поверх всех точно на прямоугольник в физических пикселях.
@@ -220,18 +225,26 @@ pub fn show_window(hwnd: isize) {
     focus_window(hwnd);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn place_window(hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
+    crate::macos::place_window(hwnd)
+}
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::{focus_window, hide_window, show_window};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn place_window(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
     true
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn focus_window(_hwnd: isize) {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn hide_window(_hwnd: isize) {}
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show_window(_hwnd: isize) {}
 
 /// Папка «Изображения» пользователя (с учётом переноса в OneDrive).

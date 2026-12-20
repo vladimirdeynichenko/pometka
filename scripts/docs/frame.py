@@ -85,7 +85,7 @@ def banner(lang):
     }[lang]
     for i, line in enumerate(lines):
         d.text((74, 400 + i * 44), line, font=body, fill=(226, 230, 240))
-    d.text((76, 530), "Windows  ·  Linux", font=small, fill=(160, 170, 196))
+    d.text((76, 530), "Windows  ·  macOS  ·  Linux", font=small, fill=(160, 170, 196))
     path = os.path.join(DOCS, f"banner-{lang}.png")
     bg.convert("RGB").save(path, optimize=True)
     print("  " + os.path.basename(path), os.path.getsize(path) // 1024, "КБ")

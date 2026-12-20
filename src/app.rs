@@ -96,7 +96,7 @@ pub struct App {
     /// HWND окна (обновляется каждый кадр) — чтобы прятать оверлей до системных диалогов.
     hwnd: Option<isize>,
     /// Linux: «Сохранить как» открыт в отдельном потоке (портал не должен блокировать окно).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     pending_save: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     text: Option<TextDraft>,
     selected: Option<usize>,
@@ -161,7 +161,7 @@ impl App {
             crop_edit: None,
             overlay: opts.overlay.take(),
             hwnd: None,
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             pending_save: None,
             text: None,
             selected: None,
@@ -576,7 +576,7 @@ impl App {
         self.save_to(&p)
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn save_as(&mut self) -> bool {
         match self.save_dialog().save_file() {
             Some(p) => self.save_to(&p),
@@ -598,7 +598,7 @@ impl App {
     }
 
     /// Linux: результат «Сохранить как» из потока диалога.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn poll_save(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.pending_save else { return };
         match rx.try_recv() {
@@ -718,7 +718,7 @@ impl App {
     }
 
     pub fn ui_save_as(&mut self, ctx: &egui::Context) {
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
             if self.pending_save.is_some() {
                 return;
@@ -1217,7 +1217,7 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         self.poll_save(ctx);
         crate::script::tick(self, ctx);
         self.handle_keys(ctx);
@@ -1238,6 +1238,7 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match frame.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as isize),
         _ => None,
     }
 }

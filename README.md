@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><img src="https://img.shields.io/github/v/release/vladimirdeynichenko/pometka?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=e11d48" alt="Версия"></a>
   <a href="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml"><img src="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml/badge.svg" alt="Сборка"></a>
-  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux-555?logo=rust&logoColor=white" alt="Windows · Linux">
+  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-555?logo=rust&logoColor=white" alt="Windows · macOS · Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MPL--2.0-2ea44f" alt="Лицензия MPL-2.0"></a>
 </p>
 
@@ -13,13 +13,13 @@
   <b>Русский</b> · <a href="README.en.md">English</a>
 </p>
 
-**Pometka** — программа для снимков экрана. Нажмите Print Screen, выделите область
+**Pometka** — программа для снимков экрана. Нажмите Print Screen (на Mac — ⌘⇧2), выделите область
 на любом мониторе, добавьте стрелки, рамки, текст или размытие и сразу скопируйте
 результат в буфер или сохраните в файл.
 
-Снимок делается в физическом разрешении экрана, поэтому на 4K-мониторах с масштабом
-150–200 % текст остаётся чётким. Программа написана на Rust и состоит из одного файла
-(около 7 МБ на Windows и 15 МБ на Linux), без браузерного движка и фоновых служб.
+Снимок делается в физическом разрешении экрана, поэтому на 4K-мониторах и Retina-дисплеях
+текст остаётся чётким. Программа работает на Windows, macOS и Linux, написана на Rust
+и состоит из одного файла без браузерного движка и фоновых служб.
 
 <p align="center">
   <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><b>⬇ Скачать Pometka</b></a>
@@ -71,6 +71,17 @@
 
 Нужны библиотеки OpenGL и xkbcommon, они есть в любом дистрибутиве с графическим окружением.
 
+### macOS 11 и новее
+Скачайте `Pometka-<версия>-macos.dmg` (Apple Silicon и Intel) и перетащите Pometka в «Программы».
+Программа пока не заверена Apple, поэтому первый запуск — правой кнопкой по Pometka → «Открыть»
+(или Системные настройки → Конфиденциальность и безопасность → «Всё равно открыть»).
+
+- После запуска Pometka живёт в **строке меню**. Снимок — **⌘⇧2** или пункт меню, там же включается запуск при входе в систему.
+- При первом снимке macOS попросит разрешение **«Запись экрана»**: включите Pometka в Системных настройках
+  (Конфиденциальность и безопасность → Запись экрана и системного аудио) и сделайте снимок ещё раз.
+- Снимается экран, на котором стоит курсор. Сочетания клавиш те же, только вместо Ctrl — ⌘.
+- Из терминала: `/Applications/Pometka.app/Contents/MacOS/pometka -f картинка.png`.
+
 ## Клавиши
 
 | Инструмент | Клавиша | | Действие | Клавиши |
@@ -95,7 +106,7 @@ pometka                     снимок экрана с выделением о
 pometka -f картинка.png     открыть файл в редакторе (-f - читает из stdin)
 pometka -o ШАБЛОН           имя файла для Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
 pometka --delay 3           снимок через 3 секунды
-pometka --tray              фоновый режим с клавишей Print Screen
+pometka --tray              фоновый режим: Print Screen, на Mac ⌘⇧2
 pometka --quit-tray         закрыть фоновый режим
 ```
 
@@ -109,6 +120,7 @@ cargo build --release
 
 - **Установщик Windows** (нужен [Inno Setup 6](https://jrsoftware.org/isinfo.php)): `powershell -File installer\build.ps1`, результат в `dist\`.
 - **Архив Linux**: `bash scripts/linux/package.sh`, результат в `dist/`.
+- **Pometka.app и .dmg** (на Mac с Xcode Command Line Tools): `bash scripts/macos/bundle.sh`, результат в `dist/`.
 - **Скриншоты и баннеры README** рисуются скриптами из `scripts/docs` на синтетической картинке, настоящий экран не снимается.
 
 ## Лицензия

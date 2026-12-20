@@ -13,6 +13,8 @@ mod capture;
 mod icon;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod model;
 mod script;
 mod toolicons;
@@ -29,6 +31,7 @@ Pometka — снимки экрана с выделением области и 
 Без аргументов: снимок всех мониторов и выделение области поверх экрана
 (тянуть мышью — область, клик — весь монитор, Ctrl+A — все экраны).
 На Wayland область выбирается системным диалогом, затем открывается редактор.
+На macOS снимается экран под курсором (нужно разрешение «Запись экрана»).
 
   -f, --filename ФАЙЛ        открыть картинку в окне редактора (\"-\" — читать из stdin)
   -o, --output-filename ШАБЛОН  имя для Ctrl+S (strftime), по умолчанию
@@ -36,9 +39,10 @@ Pometka — снимки экрана с выделением области и 
       --delay СЕК            задержка перед снимком
       --fullscreen           открыть файл на весь экран
       --early-exit           закрыться после копирования или сохранения
-      --tray                 фоновый режим: снимок по Print Screen (Windows — значок
-                             в трее; Linux — X11; на Wayland назначьте клавишу
-                             команде pometka в настройках окружения)
+      --tray                 фоновый режим: Windows — значок в трее и Print Screen;
+                             macOS — значок в строке меню и ⌘⇧2; Linux (X11) —
+                             Print Screen; на Wayland назначьте клавишу команде
+                             pometka в настройках окружения
       --quit-tray            закрыть фоновый режим
       --demo ШxВ             тестовая картинка вместо снимка (для проверки)
       --demo-overlay ШxВ     тестовый «рабочий стол» из двух мониторов в обычном окне
@@ -58,6 +62,28 @@ fn demo_image(w: u32, h: u32) -> image::RgbaImage {
             image::Rgba([r, g, b, 255])
         }
     })
+}
+
+fn icon_png(n: usize) -> Vec<u8> {
+    let img = image::RgbaImage::from_raw(n as u32, n as u32, icon::render(n)).expect("значок");
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("PNG");
+    png
+}
+
+/// Значок macOS: контейнер ICNS из PNG-кадров.
+fn icns() -> Vec<u8> {
+    let mut body = Vec::new();
+    for (kind, n) in [(b"ic11", 32), (b"ic12", 64), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024)] {
+        let png = icon_png(n);
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&((png.len() + 8) as u32).to_be_bytes());
+        body.extend_from_slice(&png);
+    }
+    let mut out = b"icns".to_vec();
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
 }
 
 fn parse_size(spec: &str) -> (u32, u32) {
@@ -83,24 +109,31 @@ fn main() {
     use tray as background;
     #[cfg(target_os = "linux")]
     use linux as background;
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    use macos as background;
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         if args.contains("--quit-tray") {
             background::quit();
             return;
         }
-        if args.contains("--tray") {
+        // macOS: открыли Pometka.app из Finder или Dock — значок в строке меню
+        // (повторное открытие, когда значок уже есть, делает снимок).
+        #[cfg(target_os = "macos")]
+        let as_app = macos::launched_as_app();
+        #[cfg(not(target_os = "macos"))]
+        let as_app = false;
+        if as_app || args.contains("--tray") {
             if let Err(e) = background::run() {
                 fail(&format!("фоновый режим: {e}"));
             }
             return;
         }
     }
-    // Служебное: значок программы в PNG (для пакета Linux и картинок README).
+    // Служебное: значок программы в PNG (пакет Linux, README) или ICNS (Pometka.app).
     if let Ok(Some(p)) = args.opt_value_from_str::<_, String>("--write-icon") {
-        let n = 256;
-        let img = image::RgbaImage::from_raw(n as u32, n as u32, icon::render(n)).expect("значок");
-        img.save(&p).unwrap_or_else(|e| fail(&format!("{p}: {e}")));
+        let res = if p.ends_with(".icns") { std::fs::write(&p, icns()) } else { std::fs::write(&p, icon_png(256)) };
+        res.unwrap_or_else(|e| fail(&format!("{p}: {e}")));
         return;
     }
     let file: Option<String> = args.opt_value_from_str(["-f", "--filename"]).unwrap_or(None);
@@ -195,7 +228,20 @@ fn main() {
                 .with_position([ov.origin.0 as f32, ov.origin.1 as f32])
                 .with_inner_size([w as f32, h as f32]);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        Some(ov) if !ov.keep_window => {
+            // Окно без рамки точно на дисплей (координаты в пунктах); уровень окна
+            // выше строки меню выставляется на первом кадре (capture::place_window).
+            let (pw, ph) = macos::overlay_points(w, h, ov.origin);
+            vp = vp
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_position([ov.origin.0 as f32, ov.origin.1 as f32])
+                .with_inner_size([pw, ph]);
+        }
+        #[cfg(windows)]
         Some(ov) if !ov.keep_window => {
             // Точное положение и размер (в физических пикселях) выставляются через Win32
             // на первом кадре, пока окно ещё не показано.
