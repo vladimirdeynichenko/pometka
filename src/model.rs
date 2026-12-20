@@ -170,7 +170,7 @@ impl Annotation {
 }
 
 pub fn marker_radius(font_px: f32) -> f32 {
-    font_px * 0.75
+    font_px * 0.64
 }
 
 /// Контур стрелки одной фигурой: древко сужается к хвосту, узкий наконечник
