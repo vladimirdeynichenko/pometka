@@ -83,16 +83,41 @@ fn capture_x11() -> Result<Desktop, String> {
     Ok(Desktop { image, origin: (0, 0), monitors, cursor, overlay: true })
 }
 
+/// Wayland: снимок через xdg-desktop-portal. Сначала без диалога (весь экран,
+/// дальше своё окно выделения, как на X11); если портал отказал — системный
+/// диалог выбора области и сразу редактор. `POMETKA_PORTAL_DIALOG=1` — сразу диалог.
 fn capture_portal() -> Result<Desktop, String> {
+    if std::env::var_os("POMETKA_PORTAL_DIALOG").is_none() {
+        match portal_shot(false) {
+            Ok(image) => {
+                let (w, h) = image.dimensions();
+                return Ok(Desktop {
+                    image,
+                    origin: (0, 0),
+                    monitors: vec![[0, 0, w as i32, h as i32]],
+                    cursor: (w as i32 / 2, h as i32 / 2),
+                    overlay: true,
+                });
+            }
+            Err(e) => eprintln!("pometka: снимок без диалога не удался ({e}), открываю системный диалог"),
+        }
+    }
+    let image = portal_shot(true)?;
+    let (w, h) = image.dimensions();
+    Ok(Desktop { image, origin: (0, 0), monitors: vec![[0, 0, w as i32, h as i32]], cursor: (w as i32 / 2, h as i32 / 2), overlay: false })
+}
+
+fn portal_shot(interactive: bool) -> Result<image::RgbaImage, String> {
     let uri = pollster::block_on(async {
-        let req = ashpd::desktop::screenshot::Screenshot::request().interactive(true).modal(true).send().await?;
+        let req = ashpd::desktop::screenshot::Screenshot::request().interactive(interactive).modal(interactive).send().await?;
         req.response().map(|r| r.uri().clone())
     })
     .map_err(|e| format!("снимок через xdg-desktop-portal не удался: {e}"))?;
     let path = uri.to_file_path().map_err(|_| format!("портал вернул не файл: {uri}"))?;
     let image = image::open(&path).map_err(|e| format!("не открывается снимок {}: {e}", path.display()))?.to_rgba8();
-    let (w, h) = image.dimensions();
-    Ok(Desktop { image, origin: (0, 0), monitors: vec![[0, 0, w as i32, h as i32]], cursor: (w as i32 / 2, h as i32 / 2), overlay: false })
+    // Портал кладёт файл в «Изображения»; снимок уже в памяти — убрать за собой.
+    let _ = std::fs::remove_file(&path);
+    Ok(image)
 }
 
 /// Папка «Изображения» по XDG (`~/.config/user-dirs.dirs`).

@@ -39,6 +39,8 @@ pub struct Overlay {
     pub cursor: Pos2,
     /// Для тестов: не двигать окно на весь рабочий стол.
     pub keep_window: bool,
+    /// Wayland: окно ставит композитор (на весь экран), снимок вписывается в него.
+    pub fit: bool,
     pub frames: u32,
     pub focused: bool,
 }
@@ -917,8 +919,17 @@ impl App {
         // Вписать, но не крупнее 1:1 в физических пикселях: на 4K-мониторе
         // снимок 4K показывается пиксель в пиксель.
         let fit = (rect.width() / isz.x).min(rect.height() / isz.y).min(1.0 / ppp);
-        let scale = if self.overlay.is_some() { 1.0 / ppp } else { self.zoom.unwrap_or(fit) };
-        let mut origin = if self.overlay.is_some() { rect.min } else { rect.center() - isz * scale / 2.0 + self.pan };
+        let ov_fit = self.overlay.as_ref().is_some_and(|o| o.fit);
+        let scale = match &self.overlay {
+            Some(_) if ov_fit => (rect.width() / isz.x).min(rect.height() / isz.y),
+            Some(_) => 1.0 / ppp,
+            None => self.zoom.unwrap_or(fit),
+        };
+        let mut origin = match &self.overlay {
+            Some(_) if ov_fit => rect.center() - isz * scale / 2.0,
+            Some(_) => rect.min,
+            None => rect.center() - isz * scale / 2.0 + self.pan,
+        };
         origin = pos2((origin.x * ppp).round() / ppp, (origin.y * ppp).round() / ppp);
         self.view = (origin, scale);
         let to_screen = |p: Pos2| origin + p.to_vec2() * scale;

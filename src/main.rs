@@ -169,6 +169,7 @@ fn main() {
             ],
             cursor: pos2(half * 1.5, h as f32 / 2.0),
             keep_window: std::env::var_os("POMETKA_DEMO_PLACE").is_none(),
+            fit: std::env::var_os("POMETKA_DEMO_FIT").is_some(),
             frames: 0,
             focused: false,
         });
@@ -193,7 +194,7 @@ fn main() {
         let (w, h) = desk.image.dimensions();
         early_exit = true;
         if !desk.overlay {
-            // Wayland: область уже выбрана системным диалогом — сразу редактор.
+            // Wayland, системный диалог: область уже выбрана — сразу редактор.
             desk.image
         } else {
         overlay = Some(app::Overlay {
@@ -202,6 +203,7 @@ fn main() {
             monitors: desk.monitors.iter().map(|m| Rect::from_min_max(pos2(m[0] as f32, m[1] as f32), pos2(m[2] as f32, m[3] as f32))).collect(),
             cursor: pos2(desk.cursor.0 as f32, desk.cursor.1 as f32),
             keep_window: false,
+            fit: cfg!(target_os = "linux") && desk.monitors.len() == 1 && wayland(),
             frames: 0,
             focused: false,
         });
@@ -215,6 +217,10 @@ fn main() {
         .with_app_id("pometka")
         .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }));
     match &overlay {
+        Some(ov) if ov.fit && !ov.keep_window => {
+            // Wayland: положение окна задаёт композитор — окно без рамки на весь экран.
+            vp = vp.with_decorations(false).with_fullscreen(true);
+        }
         #[cfg(target_os = "linux")]
         Some(ov) if !ov.keep_window => {
             // X11: окно без рамки сразу на весь рабочий стол. Масштаб winit = 1,
@@ -274,4 +280,12 @@ fn main() {
     if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
         fail(&format!("не удалось открыть окно: {e}"));
     }
+}
+
+/// Сеанс Wayland (на других системах — нет).
+fn wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::is_wayland();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
