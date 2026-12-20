@@ -45,18 +45,6 @@ pub struct Overlay {
     pub focused: bool,
 }
 
-/// Linux: поток, который держит скопированную картинку в буфере обмена.
-#[cfg(target_os = "linux")]
-static CLIPBOARD_HOLD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
-
-/// Linux: после закрытия окна дождаться, пока буфер не займёт другая программа.
-pub fn wait_clipboard() {
-    #[cfg(target_os = "linux")]
-    if let Some(h) = CLIPBOARD_HOLD.lock().unwrap().take() {
-        let _ = h.join();
-    }
-}
-
 impl Overlay {
     fn monitor_at(&self, p: Pos2) -> Option<Rect> {
         self.monitors.iter().copied().find(|m| m.contains(p))
@@ -726,20 +714,18 @@ impl App {
         let closing = close || self.opts.early_exit;
         #[cfg(target_os = "linux")]
         if closing && self.script.is_none() {
-            // В X11 и Wayland содержимое буфера отдаёт процесс-владелец: если сразу выйти,
-            // вставлять будет нечего. Окно закрываем сразу (спрятать его на Wayland нельзя),
-            // а буфер держит отдельный поток, пока его не займёт другая программа;
-            // main дожидается потока (wait_clipboard).
-            let img = self.export();
-            let h = std::thread::spawn(move || {
-                use arboard::SetExtLinux;
-                let (w, h) = img.dimensions();
-                let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() };
-                let res = arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data));
-                std::process::exit(if res.is_ok() { 0 } else { 1 });
-            });
-            *CLIPBOARD_HOLD.lock().unwrap() = Some(h);
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            // В X11 и Wayland содержимое буфера отдаёт процесс-владелец: если просто выйти,
+            // вставлять будет нечего. Картинку держит отдельный служебный процесс
+            // (pometka --hold-clipboard), а Pometka сразу завершается — вместе с процессом
+            // исчезает и окно (на Wayland его нельзя ни спрятать, ни надёжно закрыть,
+            // не обслуживая цикл событий).
+            match crate::linux::spawn_clipboard_holder(&self.export()) {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("pometka: {e}");
+                    self.toast("Не удалось скопировать в буфер обмена");
+                }
+            }
             return;
         }
         if closing {

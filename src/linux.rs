@@ -120,6 +120,49 @@ fn portal_shot(interactive: bool) -> Result<image::RgbaImage, String> {
     Ok(image)
 }
 
+/// Запустить `pometka --hold-clipboard` и передать ему картинку через stdin
+/// (ширина и высота — u32 LE, затем RGBA). Возвращается, когда данные переданы.
+pub fn spawn_clipboard_holder(img: &RgbaImage) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = Command::new(exe)
+        .arg("--hold-clipboard")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("не запускается процесс буфера обмена: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("нет stdin у процесса буфера обмена")?;
+    let (w, h) = img.dimensions();
+    stdin.write_all(&w.to_le_bytes()).and_then(|_| stdin.write_all(&h.to_le_bytes())).and_then(|_| stdin.write_all(img.as_raw())).map_err(|e| format!("не передаётся картинка в буфер обмена: {e}"))?;
+    Ok(())
+}
+
+/// `pometka --hold-clipboard`: прочитать картинку из stdin, положить в буфер обмена
+/// и ждать, пока его не займёт другая программа. Код возврата процесса.
+pub fn hold_clipboard() -> i32 {
+    use arboard::SetExtLinux;
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if std::io::stdin().read_to_end(&mut buf).is_err() || buf.len() < 8 {
+        return 1;
+    }
+    let w = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let h = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    if buf.len() != 8 + w * h * 4 {
+        return 1;
+    }
+    buf.drain(..8);
+    let data = arboard::ImageData { width: w, height: h, bytes: buf.into() };
+    match arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("pometka: буфер обмена: {e}");
+            1
+        }
+    }
+}
+
 /// Папка «Изображения» по XDG (`~/.config/user-dirs.dirs`).
 pub fn pictures_dir() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);

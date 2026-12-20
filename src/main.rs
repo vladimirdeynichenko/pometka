@@ -105,6 +105,11 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    // Linux: служебный процесс, который держит скопированную картинку в буфере.
+    #[cfg(target_os = "linux")]
+    if args.contains("--hold-clipboard") {
+        std::process::exit(linux::hold_clipboard());
+    }
     #[cfg(windows)]
     use tray as background;
     #[cfg(target_os = "linux")]
@@ -280,7 +285,6 @@ fn main() {
     if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
         fail(&format!("не удалось открыть окно: {e}"));
     }
-    app::wait_clipboard();
 }
 
 /// Сеанс Wayland (на других системах — нет).
