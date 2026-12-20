@@ -1,6 +1,6 @@
 [package]
 name = "pometka"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Screenshot tool for Windows, macOS and Linux with region selection and annotations"
 license = "MPL-2.0"
