@@ -1,0 +1,174 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Linux: снимок экрана и фоновый режим с клавишей Print Screen.
+//!
+//! X11 — снимок всего корневого окна в физических пикселях (x11rb, без системных
+//! библиотек), мониторы из RandR, оверлей выделения поверх всех экранов, как на Windows.
+//! Wayland не даёт приложениям читать экран и ставить окна в нужные координаты,
+//! поэтому там снимок делает xdg-desktop-portal (GNOME и KDE показывают свой выбор
+//! области), а картинка открывается в обычном окне редактора.
+
+#![cfg(target_os = "linux")]
+
+use std::path::PathBuf;
+
+use image::RgbaImage;
+use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, GrabMode, ImageFormat, ModMask};
+use x11rb::protocol::Event;
+
+use crate::capture::Desktop;
+
+/// Сеанс Wayland (и программа не запущена принудительно через XWayland).
+pub fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var("POMETKA_X11").map_or(true, |v| v.is_empty())
+}
+
+pub fn capture_desktop() -> Result<Desktop, String> {
+    if is_wayland() {
+        capture_portal()
+    } else {
+        capture_x11()
+    }
+}
+
+fn capture_x11() -> Result<Desktop, String> {
+    let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("нет соединения с X-сервером: {e}"))?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let (w, h) = (screen.width_in_pixels as u32, screen.height_in_pixels as u32);
+
+    let mut monitors: Vec<[i32; 4]> = conn
+        .randr_get_monitors(root, true)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.monitors.iter().map(|m| [m.x as i32, m.y as i32, m.x as i32 + m.width as i32, m.y as i32 + m.height as i32]).collect())
+        .unwrap_or_default();
+    if monitors.is_empty() {
+        monitors.push([0, 0, w as i32, h as i32]);
+    }
+    let cursor = conn
+        .query_pointer(root)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|p| (p.root_x as i32, p.root_y as i32))
+        .unwrap_or((w as i32 / 2, h as i32 / 2));
+
+    // Полосами: один ответ на весь рабочий стол 8K может не пролезть в лимит запроса.
+    let mut image = RgbaImage::new(w, h);
+    let strip = 256u32;
+    let mut y = 0;
+    while y < h {
+        let sh = strip.min(h - y);
+        let reply = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, 0, y as i16, w as u16, sh as u16, !0)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| format!("не удалось прочитать экран X11 (XGetImage: {e}); в сеансе Wayland нужен xdg-desktop-portal"))?;
+        let bpp = reply.data.len() / (w * sh) as usize;
+        if bpp != 4 {
+            return Err(format!("неподдерживаемый формат экрана: {} байт на пиксель", bpp));
+        }
+        for (i, px) in reply.data.chunks_exact(4).enumerate() {
+            let (x, yy) = (i as u32 % w, y + i as u32 / w);
+            image.put_pixel(x, yy, image::Rgba([px[2], px[1], px[0], 255]));
+        }
+        y += sh;
+    }
+    Ok(Desktop { image, origin: (0, 0), monitors, cursor, overlay: true })
+}
+
+fn capture_portal() -> Result<Desktop, String> {
+    let uri = pollster::block_on(async {
+        let req = ashpd::desktop::screenshot::Screenshot::request().interactive(true).modal(true).send().await?;
+        req.response().map(|r| r.uri().clone())
+    })
+    .map_err(|e| format!("снимок через xdg-desktop-portal не удался: {e}"))?;
+    let path = uri.to_file_path().map_err(|_| format!("портал вернул не файл: {uri}"))?;
+    let image = image::open(&path).map_err(|e| format!("не открывается снимок {}: {e}", path.display()))?.to_rgba8();
+    let (w, h) = image.dimensions();
+    Ok(Desktop { image, origin: (0, 0), monitors: vec![[0, 0, w as i32, h as i32]], cursor: (w as i32 / 2, h as i32 / 2), overlay: false })
+}
+
+/// Папка «Изображения» по XDG (`~/.config/user-dirs.dirs`).
+pub fn pictures_dir() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let text = std::fs::read_to_string(cfg.join("user-dirs.dirs")).ok()?;
+    let line = text.lines().find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR="))?;
+    let v = line.trim_matches('"').replace("$HOME", &home.to_string_lossy());
+    Some(PathBuf::from(v))
+}
+
+fn pid_file() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("pometka-tray.pid")
+}
+
+/// `pometka --quit-tray`: завершить фоновый процесс.
+pub fn quit() {
+    if let Ok(pid) = std::fs::read_to_string(pid_file()) {
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        let _ = std::fs::remove_file(pid_file());
+    }
+}
+
+/// `pometka --tray`: фоновый процесс, перехватывающий Print Screen (только X11).
+pub fn run() -> Result<(), String> {
+    if is_wayland() {
+        return Err("на Wayland глобальные клавиши задаются в настройках окружения: назначьте на Print Screen команду «pometka» \
+                    (GNOME: Параметры → Клавиатура → Комбинации клавиш, KDE: Параметры → Комбинации клавиш)"
+            .into());
+    }
+    if let Ok(pid) = std::fs::read_to_string(pid_file()) {
+        if std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() {
+            return Ok(()); // уже запущен
+        }
+    }
+    let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("нет соединения с X-сервером: {e}"))?;
+    let root = conn.setup().roots[screen_num].root;
+    let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
+    let map = conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+    const XK_PRINT: u32 = 0xff61;
+    let per = map.keysyms_per_keycode as usize;
+    let codes: Vec<u8> = map
+        .keysyms
+        .chunks(per.max(1))
+        .enumerate()
+        .filter(|(_, syms)| syms.contains(&XK_PRINT))
+        .map(|(i, _)| min + i as u8)
+        .collect();
+    if codes.is_empty() {
+        return Err("на клавиатуре нет клавиши Print Screen".into());
+    }
+    // Без модификаторов, с учётом Num Lock и Caps Lock; Alt+Print остаётся системным.
+    for &code in &codes {
+        for m in [ModMask::default(), ModMask::M2, ModMask::LOCK, ModMask::M2 | ModMask::LOCK] {
+            conn.grab_key(true, root, m, code, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|e| e.to_string())?;
+        }
+    }
+    conn.change_window_attributes(root, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS))
+        .map_err(|e| e.to_string())?;
+    conn.flush().map_err(|e| e.to_string())?;
+    let _ = std::fs::write(pid_file(), std::process::id().to_string());
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut children: Vec<std::process::Child> = Vec::new();
+    loop {
+        let ev = conn.wait_for_event().map_err(|e| e.to_string())?;
+        if let Event::KeyPress(_) = ev {
+            children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            let mut cmd = std::process::Command::new(&exe);
+            if let Ok(a) = std::env::var("POMETKA_TRAY_ARGS") {
+                cmd.args(a.split_whitespace());
+            }
+            if let Ok(c) = cmd.spawn() {
+                children.push(c);
+            }
+        }
+    }
+}

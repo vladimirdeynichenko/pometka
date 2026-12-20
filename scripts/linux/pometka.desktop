@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Pometka
+GenericName=Screenshot Tool
+GenericName[ru]=Снимок экрана
+Comment=Take a screenshot, select an area and annotate it
+Comment[ru]=Снимок экрана с выделением области и пометками
+Exec=pometka
+Icon=pometka
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;annotate;capture;скриншот;снимок;
+StartupWMClass=pometka
+Actions=Open;
+
+[Desktop Action Open]
+Name=Open image…
+Name[ru]=Открыть картинку…
+Exec=pometka -f %f

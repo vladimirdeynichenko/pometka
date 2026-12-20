@@ -1,0 +1,109 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Векторные иконки инструментов (рисуются средствами egui, без шрифтов и картинок).
+
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+
+use crate::model::Tool;
+
+/// Кнопка-иконка 32×32. Возвращает true при клике.
+pub fn tool_button(ui: &mut egui::Ui, tool: Tool, selected: bool, tip: &str) -> bool {
+    let size = Vec2::splat(32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let vis = ui.style().interact_selectable(&resp, selected);
+    if selected || resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0f32, vis.weak_bg_fill);
+    }
+    let fg = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
+    paint(ui.painter(), rect.shrink(7.0), tool, fg);
+    resp.on_hover_text(tip).clicked()
+}
+
+fn at(r: Rect, x: f32, y: f32) -> Pos2 {
+    pos2(r.min.x + r.width() * x, r.min.y + r.height() * y)
+}
+
+pub fn paint(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
+    let st = Stroke::new(1.8f32, c);
+    match tool {
+        Tool::Select => {
+            // крестовина со стрелками — «двигать»
+            let m = r.center();
+            p.line_segment([at(r, 0.5, 0.0), at(r, 0.5, 1.0)], st);
+            p.line_segment([at(r, 0.0, 0.5), at(r, 1.0, 0.5)], st);
+            let h = r.width() * 0.2;
+            for (tip, d) in [
+                (at(r, 0.5, 0.0), vec2(0.0, 1.0)),
+                (at(r, 0.5, 1.0), vec2(0.0, -1.0)),
+                (at(r, 0.0, 0.5), vec2(1.0, 0.0)),
+                (at(r, 1.0, 0.5), vec2(-1.0, 0.0)),
+            ] {
+                let n = vec2(-d.y, d.x);
+                p.add(Shape::convex_polygon(vec![tip, tip + d * h + n * h * 0.7, tip + d * h - n * h * 0.7], c, Stroke::NONE));
+            }
+            let _ = m;
+        }
+        Tool::Crop => {
+            p.add(Shape::line(vec![at(r, 0.25, 0.0), at(r, 0.25, 0.75), at(r, 1.0, 0.75)], st));
+            p.add(Shape::line(vec![at(r, 0.0, 0.25), at(r, 0.75, 0.25), at(r, 0.75, 1.0)], st));
+        }
+        Tool::Brush => {
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    at(r, t, 0.55 + 0.3 * (t * std::f32::consts::TAU * 1.2).sin() * (1.0 - t * 0.4))
+                })
+                .collect();
+            p.add(Shape::line(pts, Stroke::new(2.4f32, c)));
+        }
+        Tool::Line => {
+            p.line_segment([at(r, 0.05, 0.95), at(r, 0.95, 0.05)], Stroke::new(2.2f32, c));
+        }
+        Tool::Arrow => {
+            p.line_segment([at(r, 0.05, 0.95), at(r, 0.75, 0.25)], Stroke::new(2.2f32, c));
+            p.add(Shape::convex_polygon(vec![at(r, 1.0, 0.0), at(r, 0.45, 0.12), at(r, 0.88, 0.55)], c, Stroke::NONE));
+        }
+        Tool::Rect => {
+            p.rect_stroke(Rect::from_min_max(at(r, 0.0, 0.15), at(r, 1.0, 0.85)), 1.0f32, st);
+        }
+        Tool::Ellipse => {
+            p.add(Shape::ellipse_stroke(r.center(), vec2(r.width() * 0.5, r.height() * 0.38), st));
+        }
+        Tool::Text => {
+            p.text(r.center(), Align2::CENTER_CENTER, "T", FontId::proportional(r.height() * 1.25), c);
+        }
+        Tool::Marker => {
+            p.circle_filled(r.center(), r.width() * 0.5, c);
+            let fg = if c.r() as u32 + c.g() as u32 + c.b() as u32 > 380 { Color32::BLACK } else { Color32::WHITE };
+            p.text(r.center(), Align2::CENTER_CENTER, "1", FontId::proportional(r.height() * 0.75), fg);
+        }
+        Tool::Highlight => {
+            // жёлтая полоса маркера поверх «строки текста»
+            p.rect_filled(Rect::from_min_max(at(r, 0.0, 0.3), at(r, 1.0, 0.7)), 2.0f32, Color32::from_rgba_unmultiplied(255, 215, 0, 140));
+            p.line_segment([at(r, 0.1, 0.5), at(r, 0.9, 0.5)], Stroke::new(1.5f32, c));
+            p.line_segment([at(r, 0.1, 0.9), at(r, 0.6, 0.9)], Stroke::new(1.5f32, c.gamma_multiply(0.6)));
+        }
+        Tool::Blur => {
+            // мягкая капля: концентрические круги с затуханием
+            for i in 0..6 {
+                let k = 1.0 - i as f32 / 6.0;
+                p.circle_filled(r.center(), r.width() * 0.5 * k, c.gamma_multiply(0.12 + 0.1 * i as f32));
+            }
+        }
+        Tool::Pixelate => {
+            let n = 3;
+            let s = r.width() / n as f32;
+            for y in 0..n {
+                for x in 0..n {
+                    let a = if (x + y) % 2 == 0 { 1.0 } else { 0.35 };
+                    let cell = Rect::from_min_size(pos2(r.min.x + x as f32 * s, r.min.y + y as f32 * s), Vec2::splat(s - 1.0));
+                    p.rect_filled(cell, 0.0f32, c.gamma_multiply(a));
+                }
+            }
+        }
+    }
+}

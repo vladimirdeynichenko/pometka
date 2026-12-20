@@ -1,0 +1,1312 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Окно редактора: холст, панели инструментов, горячие клавиши, копирование и сохранение.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ab_glyph::FontArc;
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CursorIcon, Event, FontFamily, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
+    Shape as EShape, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
+use tiny_skia::Pixmap;
+
+use crate::model::{self, Annotation, Shape, Size, Tool};
+use crate::script::Script;
+
+pub const FONT_FAMILY: &str = "annot";
+
+pub struct Options {
+    /// Шаблон имени для быстрого сохранения (формат chrono).
+    pub output: String,
+    pub early_exit: bool,
+    pub fullscreen: bool,
+    /// Режим как во Flameshot: окно поверх всех мониторов, сначала выделение области.
+    pub overlay: Option<Overlay>,
+}
+
+pub struct Overlay {
+    /// Левый верхний угол рабочего стола и его размер в физических пикселях.
+    pub origin: (i32, i32),
+    pub size: (u32, u32),
+    /// Мониторы в пикселях снимка.
+    pub monitors: Vec<Rect>,
+    pub cursor: Pos2,
+    /// Для тестов: не двигать окно на весь рабочий стол.
+    pub keep_window: bool,
+    pub frames: u32,
+    pub focused: bool,
+}
+
+impl Overlay {
+    fn monitor_at(&self, p: Pos2) -> Option<Rect> {
+        self.monitors.iter().copied().find(|m| m.contains(p))
+    }
+}
+
+struct CropEdit {
+    /// Какие стороны тянем: левая, верхняя, правая, нижняя (все четыре — перенос).
+    edges: [bool; 4],
+    start: Pos2,
+    orig: Rect,
+    changed: bool,
+}
+
+#[derive(Clone, Default)]
+struct State {
+    anns: Vec<Annotation>,
+    crop: Option<Rect>,
+}
+
+struct TextDraft {
+    pos: Pos2,
+    text: String,
+    color: Color32,
+    font_px: f32,
+}
+
+pub struct App {
+    base: Pixmap,
+    composed: Pixmap,
+    font: Option<FontArc>,
+    st: State,
+    undo: Vec<State>,
+    redo: Vec<State>,
+    tex: Option<TextureHandle>,
+    dirty: bool,
+    /// Область текстуры, которую надо дозалить из `composed` (после добавления одной фигуры).
+    partial: Option<Rect>,
+    /// Аннотация, которую сейчас тащат: на холсте рисуется превью, в текстуре её нет.
+    hidden: Option<usize>,
+
+    pub tool: Tool,
+    pub color: Color32,
+    pub size: Size,
+    pub fill: bool,
+
+    draft: Option<Annotation>,
+    crop_draft: Option<(Pos2, Pos2)>,
+    crop_edit: Option<CropEdit>,
+    overlay: Option<Overlay>,
+    /// HWND окна (обновляется каждый кадр) — чтобы прятать оверлей до системных диалогов.
+    hwnd: Option<isize>,
+    /// Linux: «Сохранить как» открыт в отдельном потоке (портал не должен блокировать окно).
+    #[cfg(not(windows))]
+    pending_save: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    text: Option<TextDraft>,
+    selected: Option<usize>,
+    move_last: Option<Pos2>,
+    moved: bool,
+
+    zoom: Option<f32>,
+    pan: Vec2,
+    /// Пиксели картинки → точки экрана, для перевода координат.
+    view: (Pos2, f32),
+
+    toast: Option<(String, Instant)>,
+    opts: Options,
+    res: f32,
+    pub script: Option<Script>,
+}
+
+pub const PALETTE: [Color32; 8] = [
+    Color32::from_rgb(0xe5, 0x1c, 0x23),
+    Color32::from_rgb(0xff, 0x8c, 0x00),
+    Color32::from_rgb(0xff, 0xd7, 0x00),
+    Color32::from_rgb(0x2e, 0xb8, 0x4b),
+    Color32::from_rgb(0x00, 0xb7, 0xff),
+    Color32::from_rgb(0x8e, 0x44, 0xef),
+    Color32::from_rgb(0x10, 0x10, 0x10),
+    Color32::from_rgb(0xff, 0xff, 0xff),
+];
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, img: image::RgbaImage, mut opts: Options, script: Option<Script>) -> Self {
+        let font_bytes = model::load_font_bytes();
+        let font = font_bytes.clone().and_then(|b| FontArc::try_from_vec(b).ok());
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(b) = font_bytes {
+            fonts.font_data.insert(FONT_FAMILY.into(), egui::FontData::from_owned(b));
+            fonts.families.insert(FontFamily::Name(FONT_FAMILY.into()), vec![FONT_FAMILY.into()]);
+        } else {
+            let fallback = fonts.families[&FontFamily::Proportional].clone();
+            fonts.families.insert(FontFamily::Name(FONT_FAMILY.into()), fallback);
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+
+        let base = model::pixmap_from_rgba(&img);
+        let mut app = App {
+            composed: base.clone(),
+            base,
+            font,
+            st: State::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            tex: None,
+            dirty: true,
+            partial: None,
+            hidden: None,
+            tool: if opts.overlay.is_some() { Tool::Crop } else { Tool::Arrow },
+            color: PALETTE[0],
+            size: Size::Medium,
+            fill: false,
+            draft: None,
+            crop_draft: None,
+            crop_edit: None,
+            overlay: opts.overlay.take(),
+            hwnd: None,
+            #[cfg(not(windows))]
+            pending_save: None,
+            text: None,
+            selected: None,
+            move_last: None,
+            moved: false,
+            zoom: None,
+            pan: Vec2::ZERO,
+            view: (Pos2::ZERO, 1.0),
+            toast: None,
+            opts,
+            res: 1.0,
+            script,
+        };
+        app.reset_res();
+        app
+    }
+
+    fn reset_res(&mut self) {
+        // Толщины и кегли растут с разрешением: на 4K стрелка не должна быть «волоском».
+        let base = match self.overlay.as_ref().and_then(|o| o.monitor_at(o.cursor).or(o.monitors.first().copied())) {
+            Some(m) => m.height().min(m.width()),
+            None => self.base.height().min(self.base.width()) as f32,
+        };
+        self.res = (base / 1080.0).max(1.0);
+    }
+
+    pub fn image_size(&self) -> Vec2 {
+        vec2(self.base.width() as f32, self.base.height() as f32)
+    }
+
+    pub fn set_image(&mut self, img: image::RgbaImage) {
+        self.base = model::pixmap_from_rgba(&img);
+        self.composed = self.base.clone();
+        self.st = State::default();
+        self.undo.clear();
+        self.redo.clear();
+        self.draft = None;
+        self.text = None;
+        self.selected = None;
+        self.zoom = None;
+        self.pan = Vec2::ZERO;
+        self.dirty = true;
+        self.reset_res();
+    }
+
+    fn width(&self) -> f32 {
+        3.0 * self.size.mul() * self.res
+    }
+
+    fn font_px(&self) -> f32 {
+        (14.0 + 10.0 * self.size.mul()) * self.res
+    }
+
+    fn annotation(&self, shape: Shape) -> Annotation {
+        Annotation { shape, color: self.color, width: self.width(), font_px: self.font_px() }
+    }
+
+    fn push_undo(&mut self) {
+        self.undo.push(self.st.clone());
+        self.redo.clear();
+    }
+
+    fn commit(&mut self, a: Annotation) {
+        self.push_undo();
+        if !self.dirty && self.hidden.is_none() && self.tex.is_some() {
+            // Добавление в конец: дорисовать одну фигуру и дозалить её область,
+            // не пересобирая весь (возможно, многомониторный 4K) снимок.
+            model::draw(&mut self.composed, &a, self.font.as_ref());
+            let b = a.bounds(self.font.as_ref()).expand(a.width + a.font_px * 0.5 + 4.0);
+            self.partial = Some(self.partial.map_or(b, |p| p.union(b)));
+        } else {
+            self.dirty = true;
+        }
+        self.st.anns.push(a);
+    }
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    // ---------- Действия указателем (общие для мыши и сценария тестов) ----------
+
+    pub fn set_tool(&mut self, t: Tool) {
+        self.commit_text();
+        self.selected = None;
+        self.tool = t;
+    }
+
+    /// Какие стороны выделения под точкой (с допуском в 8 точек экрана).
+    fn crop_hit(&self, p: Pos2) -> Option<[bool; 4]> {
+        let c = self.st.crop?;
+        let tol = 8.0 / self.view.1.max(0.01);
+        let in_x = p.x >= c.min.x - tol && p.x <= c.max.x + tol;
+        let in_y = p.y >= c.min.y - tol && p.y <= c.max.y + tol;
+        let e = [
+            (p.x - c.min.x).abs() <= tol && in_y,
+            (p.y - c.min.y).abs() <= tol && in_x,
+            (p.x - c.max.x).abs() <= tol && in_y,
+            (p.y - c.max.y).abs() <= tol && in_x,
+        ];
+        e.iter().any(|b| *b).then_some(e)
+    }
+
+    fn start_crop_edit(&mut self, p: Pos2, edges: [bool; 4]) {
+        if let Some(orig) = self.st.crop {
+            self.push_undo();
+            self.crop_edit = Some(CropEdit { edges, start: p, orig, changed: false });
+        }
+    }
+
+    pub fn pointer_down(&mut self, p: Pos2) {
+        let size = self.image_size();
+        if self.overlay.is_some() && self.text.is_none() {
+            if let Some(e) = self.crop_hit(p) {
+                self.start_crop_edit(p, e);
+                return;
+            }
+        }
+        match self.tool {
+            Tool::Select => {
+                let font = self.font.clone();
+                self.selected = self.st.anns.iter().rposition(|a| a.bounds(font.as_ref()).contains(p));
+                if self.selected.is_none() && self.overlay.is_some() && self.st.crop.is_some_and(|c| c.contains(p)) {
+                    // Как во Flameshot: без инструмента перетаскивание двигает выделение.
+                    self.start_crop_edit(p, [true; 4]);
+                    return;
+                }
+                if let Some(i) = self.selected {
+                    self.push_undo();
+                    self.move_last = Some(p);
+                    self.moved = false;
+                    self.hidden = Some(i);
+                    self.dirty = true;
+                }
+            }
+            Tool::Crop => {
+                let p = p.clamp(Pos2::ZERO, size.to_pos2());
+                self.crop_draft = Some((p, p));
+            }
+            Tool::Brush => self.draft = Some(self.annotation(Shape::Brush { pts: vec![p] })),
+            Tool::Line => self.draft = Some(self.annotation(Shape::Line { a: p, b: p })),
+            Tool::Arrow => self.draft = Some(self.annotation(Shape::Arrow { a: p, b: p })),
+            Tool::Rect => self.draft = Some(self.annotation(Shape::Rect { a: p, b: p, fill: self.fill })),
+            Tool::Ellipse => self.draft = Some(self.annotation(Shape::Ellipse { a: p, b: p, fill: self.fill })),
+            Tool::Highlight => self.draft = Some(self.annotation(Shape::Highlight { a: p, b: p })),
+            Tool::Blur => self.draft = Some(self.annotation(Shape::Blur { a: p, b: p })),
+            Tool::Pixelate => self.draft = Some(self.annotation(Shape::Pixelate { a: p, b: p })),
+            Tool::Marker => {
+                let n = self.st.anns.iter().filter(|a| matches!(a.shape, Shape::Marker { .. })).count() as u32 + 1;
+                let a = self.annotation(Shape::Marker { c: p, n });
+                self.commit(a);
+            }
+            Tool::Text => {
+                self.commit_text();
+                self.text = Some(TextDraft { pos: p, text: String::new(), color: self.color, font_px: self.font_px() });
+            }
+        }
+    }
+
+    pub fn pointer_move(&mut self, p: Pos2, shift: bool) {
+        let size = self.image_size();
+        if let Some(ce) = self.crop_edit.as_mut() {
+            let d = p - ce.start;
+            let o = ce.orig;
+            let r = if ce.edges == [true; 4] {
+                // перенос целиком, не выходя за снимок
+                let dx = d.x.clamp(-o.min.x, size.x - o.max.x);
+                let dy = d.y.clamp(-o.min.y, size.y - o.max.y);
+                o.translate(vec2(dx, dy))
+            } else {
+                let [l, t, r, b] = ce.edges;
+                let a = pos2(if l { o.min.x + d.x } else { o.min.x }, if t { o.min.y + d.y } else { o.min.y });
+                let z = pos2(if r { o.max.x + d.x } else { o.max.x }, if b { o.max.y + d.y } else { o.max.y });
+                Rect::from_two_pos(a.clamp(Pos2::ZERO, size.to_pos2()), z.clamp(Pos2::ZERO, size.to_pos2()))
+            };
+            let r = Rect::from_min_max(r.min.round(), r.max.round());
+            if r.width() >= 1.0 && r.height() >= 1.0 {
+                ce.changed |= Some(r) != self.st.crop;
+                self.st.crop = Some(r);
+            }
+            return;
+        }
+        if let (Some(i), Some(last)) = (self.selected, self.move_last) {
+            if let Some(a) = self.st.anns.get_mut(i) {
+                a.translate(p - last);
+                self.moved |= p != last;
+            }
+            self.move_last = Some(p);
+            return;
+        }
+        if let Some((a, _)) = self.crop_draft {
+            let p = p.clamp(Pos2::ZERO, self.image_size().to_pos2());
+            self.crop_draft = Some((a, p));
+            return;
+        }
+        let min_step = 1.0 / self.view.1.max(0.01);
+        if let Some(d) = self.draft.as_mut() {
+            match &mut d.shape {
+                Shape::Brush { pts } => {
+                    if pts.last().map_or(true, |l| l.distance(p) >= min_step) {
+                        pts.push(p);
+                    }
+                }
+                Shape::Line { a, b } | Shape::Arrow { a, b } => *b = if shift { snap_angle(*a, p) } else { p },
+                Shape::Rect { a, b, .. } | Shape::Ellipse { a, b, .. } | Shape::Highlight { a, b } => {
+                    *b = if shift { square(*a, p) } else { p }
+                }
+                Shape::Blur { b, .. } | Shape::Pixelate { b, .. } => *b = p,
+                Shape::Marker { .. } | Shape::Text { .. } => {}
+            }
+        }
+    }
+
+    pub fn pointer_up(&mut self) {
+        if let Some(ce) = self.crop_edit.take() {
+            if !ce.changed {
+                self.undo.pop();
+            }
+            return;
+        }
+        if self.move_last.take().is_some() {
+            if !self.moved {
+                self.undo.pop();
+            }
+            self.hidden = None;
+            self.dirty = true;
+            return;
+        }
+        if let Some((a, b)) = self.crop_draft.take() {
+            let r = Rect::from_two_pos(a, b);
+            let picked = if r.width() >= 4.0 && r.height() >= 4.0 {
+                Some(Rect::from_min_max(r.min.round(), r.max.round()))
+            } else {
+                // Клик без перетаскивания в оверлее — весь монитор под курсором.
+                self.overlay.as_ref().and_then(|o| o.monitor_at(a))
+            };
+            if let Some(c) = picked {
+                self.push_undo();
+                self.st.crop = Some(c);
+                if self.overlay.is_some() {
+                    self.tool = Tool::Select;
+                } else {
+                    self.toast(format!("Обрезка {}×{} — Esc в режиме обрезки сбрасывает", c.width(), c.height()));
+                }
+            }
+            return;
+        }
+        if let Some(d) = self.draft.take() {
+            let r = d.bounds(None);
+            let tiny = match &d.shape {
+                Shape::Brush { .. } => false,
+                Shape::Line { a, b } | Shape::Arrow { a, b } => a.distance(*b) < 2.0,
+                _ => r.width() - d.width < 2.0 || r.height() - d.width < 2.0,
+            };
+            if !tiny {
+                self.commit(d);
+            }
+        }
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        if let Some(t) = self.text.as_mut() {
+            t.text.push_str(s);
+        }
+    }
+
+    pub fn commit_text(&mut self) {
+        if let Some(t) = self.text.take() {
+            if !t.text.trim().is_empty() {
+                let a = Annotation { shape: Shape::Text { pos: t.pos, text: t.text }, color: t.color, width: self.width(), font_px: t.font_px };
+                self.commit(a);
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        self.commit_text();
+        if let Some(s) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.st, s));
+            self.selected = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.st, s));
+            self.selected = None;
+            self.dirty = true;
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(i) = self.selected.take() {
+            if i < self.st.anns.len() {
+                self.push_undo();
+                self.st.anns.remove(i);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.push_undo();
+        self.st.crop = Some(Rect::from_min_size(Pos2::ZERO, self.image_size()));
+        if self.overlay.is_some() && self.tool == Tool::Crop {
+            self.tool = Tool::Select;
+        }
+    }
+
+    fn nudge_crop(&mut self, d: Vec2, resize: bool) {
+        let Some(c) = self.st.crop else { return };
+        let size = self.image_size();
+        let r = if resize {
+            Rect::from_min_max(c.min, (c.max + d).max(c.min + vec2(1.0, 1.0)).min(size.to_pos2()))
+        } else {
+            let dx = d.x.clamp(-c.min.x, size.x - c.max.x);
+            let dy = d.y.clamp(-c.min.y, size.y - c.max.y);
+            c.translate(vec2(dx, dy))
+        };
+        if r != c {
+            self.push_undo();
+            self.st.crop = Some(r);
+        }
+    }
+
+    fn clear_crop(&mut self) {
+        if self.st.crop.is_some() {
+            self.push_undo();
+            self.st.crop = None;
+        }
+    }
+
+    // ---------- Результат ----------
+
+    fn recompose(&mut self) {
+        let anns: Vec<Annotation> = match self.hidden {
+            Some(h) => self.st.anns.iter().enumerate().filter(|(i, _)| *i != h).map(|(_, a)| a.clone()).collect(),
+            None => self.st.anns.clone(),
+        };
+        self.composed = model::compose(&self.base, &anns, self.font.as_ref());
+    }
+
+    /// Итоговая картинка в полном разрешении с учётом обрезки.
+    pub fn export(&mut self) -> image::RgbaImage {
+        self.commit_text();
+        if self.dirty || self.hidden.is_some() {
+            self.hidden = None;
+            self.recompose();
+            self.dirty = true; // текстуру тоже обновить
+        }
+        model::pixmap_to_rgba(&self.composed, self.st.crop)
+    }
+
+    pub fn copy(&mut self) -> bool {
+        let img = self.export();
+        let (w, h) = img.dimensions();
+        let res = arboard::Clipboard::new().and_then(|mut c| {
+            c.set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() })
+        });
+        match res {
+            Ok(()) => {
+                self.toast(format!("Скопировано в буфер: {w}×{h}"));
+                true
+            }
+            Err(e) => {
+                self.toast(format!("Не удалось скопировать: {e}"));
+                false
+            }
+        }
+    }
+
+    pub fn save_to(&mut self, path: &Path) -> bool {
+        let img = self.export();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+        let res = if ext == "jpg" || ext == "jpeg" {
+            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+            std::fs::File::create(path).map_err(image::ImageError::IoError).and_then(|f| {
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), 95);
+                enc.encode_image(&rgb)
+            })
+        } else {
+            img.save(path)
+        };
+        match res {
+            Ok(()) => {
+                self.toast(format!("Сохранено: {}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.toast(format!("Ошибка сохранения: {e}"));
+                false
+            }
+        }
+    }
+
+    fn default_path(&self) -> PathBuf {
+        let name = chrono::Local::now().format(&self.opts.output).to_string();
+        let p = PathBuf::from(&name);
+        if p.is_absolute() {
+            p
+        } else {
+            crate::capture::pictures_dir().join("Screenshots").join(p)
+        }
+    }
+
+    pub fn quick_save(&mut self) -> bool {
+        let p = self.default_path();
+        self.save_to(&p)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn save_as(&mut self) -> bool {
+        match self.save_dialog().save_file() {
+            Some(p) => self.save_to(&p),
+            None => false,
+        }
+    }
+
+    fn save_dialog(&self) -> rfd::FileDialog {
+        let def = self.default_path();
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("WebP", &["webp"])
+            .set_file_name(def.file_name().and_then(|n| n.to_str()).unwrap_or("screenshot.png"));
+        if let Some(d) = def.parent().filter(|d| d.exists()) {
+            dlg = dlg.set_directory(d);
+        }
+        dlg
+    }
+
+    /// Linux: результат «Сохранить как» из потока диалога.
+    #[cfg(not(windows))]
+    fn poll_save(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pending_save else { return };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.pending_save = None;
+                let ok = res.map(|p| self.save_to(&p)).unwrap_or(false);
+                if self.overlay.is_some() && !(ok && self.opts.early_exit) {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                self.after_output(ctx, ok);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending_save = None,
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        let Some(p) = rfd::FileDialog::new().add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() else {
+            return;
+        };
+        match image::open(&p) {
+            Ok(img) => self.set_image(img.to_rgba8()),
+            Err(e) => self.toast(format!("Не открывается {}: {e}", p.display())),
+        }
+    }
+
+    fn paste_image(&mut self) {
+        match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
+            Ok(img) => {
+                if let Some(rgba) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
+                    self.set_image(rgba);
+                    self.toast("Картинка вставлена из буфера");
+                }
+            }
+            Err(_) => self.toast("В буфере обмена нет картинки"),
+        }
+    }
+
+    pub fn set_zoom(&mut self, z: Option<f32>) {
+        self.zoom = z;
+        self.pan = Vec2::ZERO;
+    }
+
+    // ---------- Кадр ----------
+
+    pub fn after_output(&mut self, ctx: &egui::Context, ok: bool) {
+        if ok && self.opts.early_exit {
+            self.finish(ctx);
+        }
+    }
+
+    /// Оверлей лежит поверх всех окон и всех мониторов. Перед любой долгой или
+    /// модальной операцией (кодирование PNG, системный диалог) его надо убрать,
+    /// иначе он перекрывает и диалог, и весь рабочий стол, а сам не отвечает.
+    fn overlay_hide(&self) {
+        if let (Some(_), Some(h)) = (&self.overlay, self.hwnd) {
+            crate::capture::hide_window(h);
+        }
+    }
+
+    fn overlay_show(&self) {
+        if let (Some(_), Some(h)) = (&self.overlay, self.hwnd) {
+            crate::capture::show_window(h);
+        }
+    }
+
+    /// Готово (сохранено или скопировано) — закрыться. Окно оверлея к этому моменту
+    /// уже спрятано и кадров больше не получает, поэтому процесс завершается сразу,
+    /// а не по ViewportCommand::Close на следующем кадре.
+    fn finish(&self, ctx: &egui::Context) {
+        if self.overlay.is_some() {
+            std::process::exit(0);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Копировать (Ctrl+C, кнопка); `close` — закрыться в любом случае (Enter).
+    pub fn ui_copy(&mut self, ctx: &egui::Context, close: bool) {
+        let closing = close || self.opts.early_exit;
+        #[cfg(target_os = "linux")]
+        if closing && self.script.is_none() {
+            // В X11 и Wayland содержимое буфера отдаёт процесс-владелец: если сразу выйти,
+            // вставлять будет нечего. Окно прячем, а процесс ждёт в фоне, пока буфер
+            // не займёт другая программа.
+            let img = self.export();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            std::thread::spawn(move || {
+                use arboard::SetExtLinux;
+                let (w, h) = img.dimensions();
+                let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() };
+                let res = arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data));
+                std::process::exit(if res.is_ok() { 0 } else { 1 });
+            });
+            return;
+        }
+        if closing {
+            self.overlay_hide();
+        }
+        let ok = self.copy();
+        if ok && closing {
+            self.finish(ctx);
+        } else if closing {
+            self.overlay_show();
+        }
+    }
+
+    pub fn ui_quick_save(&mut self, ctx: &egui::Context) {
+        if self.opts.early_exit {
+            self.overlay_hide();
+        }
+        let ok = self.quick_save();
+        if !ok {
+            self.overlay_show();
+        }
+        self.after_output(ctx, ok);
+    }
+
+    pub fn ui_save_as(&mut self, ctx: &egui::Context) {
+        #[cfg(not(windows))]
+        {
+            if self.pending_save.is_some() {
+                return;
+            }
+            if self.overlay.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+            let dlg = self.save_dialog();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(dlg.save_file());
+            });
+            self.pending_save = Some(rx);
+            ctx.request_repaint();
+            return;
+        }
+        #[allow(unreachable_code)]
+        self.overlay_hide();
+        let ok = self.save_as();
+        if !(ok && self.opts.early_exit) {
+            self.overlay_show();
+        }
+        self.after_output(ctx, ok);
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.text.is_some() {
+            let events = ctx.input(|i| i.events.clone());
+            for e in events {
+                match e {
+                    Event::Text(s) => self.type_text(&s),
+                    Event::Paste(s) => self.type_text(&s),
+                    Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                        if let Some(t) = self.text.as_mut() {
+                            t.text.pop();
+                        }
+                    }
+                    Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
+                        if modifiers.command {
+                            self.commit_text();
+                        } else {
+                            self.type_text("\n");
+                        }
+                    }
+                    Event::Key { key: Key::Escape, pressed: true, .. } => self.commit_text(),
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        let act = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        if act(shift_cmd, Key::S) {
+            self.ui_save_as(ctx);
+        } else if act(Modifiers::COMMAND, Key::S) {
+            self.ui_quick_save(ctx);
+        }
+        if act(shift_cmd, Key::Z) || act(Modifiers::COMMAND, Key::Y) {
+            self.redo();
+        } else if act(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        }
+        if act(Modifiers::COMMAND, Key::A) {
+            self.select_all();
+        }
+        if self.overlay.is_none() {
+            if act(Modifiers::COMMAND, Key::O) {
+                self.open_dialog();
+            }
+            if act(Modifiers::COMMAND, Key::V) || ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_)))) {
+                self.paste_image();
+            }
+            if act(Modifiers::COMMAND, Key::Num0) {
+                self.set_zoom(None);
+            }
+            if act(Modifiers::COMMAND, Key::Num1) {
+                let ppp = ctx.pixels_per_point();
+                self.set_zoom(Some(1.0 / ppp));
+            }
+        } else {
+            // Стрелки — сдвиг выделения на 1 px, Shift+стрелки — размер.
+            for (k, d) in [(Key::ArrowLeft, vec2(-1.0, 0.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowDown, vec2(0.0, 1.0))] {
+                if act(Modifiers::SHIFT, k) {
+                    self.nudge_crop(d, true);
+                } else if act(Modifiers::NONE, k) {
+                    self.nudge_crop(d, false);
+                }
+            }
+        }
+        let copy = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)) || (i.modifiers.command && i.key_pressed(Key::C)));
+        if copy {
+            self.ui_copy(ctx, false);
+        }
+        if act(Modifiers::NONE, Key::Enter) {
+            // Enter — копировать в буфер и закрыться.
+            self.ui_copy(ctx, true);
+        }
+        if act(Modifiers::NONE, Key::Delete) || act(Modifiers::NONE, Key::Backspace) {
+            self.delete_selected();
+        }
+        if act(Modifiers::NONE, Key::Escape) {
+            if self.draft.take().is_some() || self.crop_draft.take().is_some() {
+            } else if self.overlay.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else if self.tool == Tool::Crop && self.st.crop.is_some() {
+                self.clear_crop();
+            } else if self.selected.take().is_some() {
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+        if ctx.input(|i| i.modifiers.any()) {
+            return;
+        }
+        for t in Tool::ALL {
+            let k = Key::from_name(t.key()).unwrap();
+            if act(Modifiers::NONE, k) {
+                self.set_tool(t);
+            }
+        }
+        if act(Modifiers::NONE, Key::F) {
+            self.fill = !self.fill;
+        }
+        for (k, s) in [(Key::Num1, Size::Small), (Key::Num2, Size::Medium), (Key::Num3, Size::Large)] {
+            if act(Modifiers::NONE, k) {
+                self.size = s;
+            }
+        }
+    }
+
+    fn update_texture(&mut self, ctx: &egui::Context) {
+        let opts = TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..TextureOptions::LINEAR };
+        if !self.dirty && self.tex.is_some() {
+            if let Some(r) = self.partial.take() {
+                let (w, h) = (self.composed.width() as i64, self.composed.height() as i64);
+                let x0 = (r.min.x.floor() as i64).clamp(0, w) as usize;
+                let y0 = (r.min.y.floor() as i64).clamp(0, h) as usize;
+                let x1 = (r.max.x.ceil() as i64).clamp(0, w) as usize;
+                let y1 = (r.max.y.ceil() as i64).clamp(0, h) as usize;
+                if x1 > x0 && y1 > y0 {
+                    let stride = w as usize * 4;
+                    let data = self.composed.data();
+                    let mut buf = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+                    for y in y0..y1 {
+                        buf.extend_from_slice(&data[y * stride + x0 * 4..y * stride + x1 * 4]);
+                    }
+                    let img = egui::ColorImage::from_rgba_premultiplied([x1 - x0, y1 - y0], &buf);
+                    if let Some(t) = self.tex.as_mut() {
+                        t.set_partial([x0, y0], img, opts);
+                    }
+                }
+            }
+            return;
+        }
+        self.recompose();
+        self.partial = None;
+        let img = egui::ColorImage::from_rgba_premultiplied([self.composed.width() as usize, self.composed.height() as usize], self.composed.data());
+        match self.tex.as_mut() {
+            Some(t) => t.set(img, opts),
+            None => self.tex = Some(ctx.load_texture("image", img, opts)),
+        }
+        self.dirty = false;
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let ppp = ctx.pixels_per_point();
+        let isz = self.image_size();
+        // Вписать, но не крупнее 1:1 в физических пикселях: на 4K-мониторе
+        // снимок 4K показывается пиксель в пиксель.
+        let fit = (rect.width() / isz.x).min(rect.height() / isz.y).min(1.0 / ppp);
+        let scale = if self.overlay.is_some() { 1.0 / ppp } else { self.zoom.unwrap_or(fit) };
+        let mut origin = if self.overlay.is_some() { rect.min } else { rect.center() - isz * scale / 2.0 + self.pan };
+        origin = pos2((origin.x * ppp).round() / ppp, (origin.y * ppp).round() / ppp);
+        self.view = (origin, scale);
+        let to_screen = |p: Pos2| origin + p.to_vec2() * scale;
+        let to_img = |p: Pos2| ((p - origin) / scale).to_pos2();
+
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0f32, Color32::from_gray(28));
+        if let Some(t) = &self.tex {
+            let r = Rect::from_min_size(origin, isz * scale);
+            painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+
+        // В оверлее колесо меняет толщину (как во Flameshot), иначе — масштаб.
+        if self.overlay.is_some() {
+            if resp.hovered() {
+                let dy = ctx.input(|i| i.raw_scroll_delta.y);
+                if dy > 0.0 {
+                    self.size = match self.size { Size::Small => Size::Medium, _ => Size::Large };
+                } else if dy < 0.0 {
+                    self.size = match self.size { Size::Large => Size::Medium, _ => Size::Small };
+                }
+            }
+        } else if let Some(hp) = resp.hover_pos() {
+            let (dy, zd) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = zd * (dy * 0.0015).exp();
+            if (factor - 1.0).abs() > 1e-4 {
+                let ip = to_img(hp);
+                let ns = (scale * factor).clamp(0.02, 32.0);
+                self.zoom = Some(ns);
+                let base_origin = rect.center() - isz * ns / 2.0;
+                self.pan = (hp - ip.to_vec2() * ns) - base_origin;
+            }
+        }
+        if self.overlay.is_none() && (resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary)) {
+            self.pan += resp.drag_delta();
+        }
+
+        let shift = ctx.input(|i| i.modifiers.shift);
+        if resp.drag_started_by(PointerButton::Primary) {
+            let o = ctx.input(|i| i.pointer.press_origin()).unwrap_or_default();
+            self.pointer_down(to_img(o));
+        }
+        if resp.dragged_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.pointer_move(to_img(p), shift);
+            }
+        }
+        if resp.drag_stopped_by(PointerButton::Primary) {
+            self.pointer_up();
+        }
+        if resp.clicked_by(PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.pointer_down(to_img(p));
+                self.pointer_up();
+            }
+        }
+        if resp.hovered() || self.crop_edit.is_some() {
+            let hp = resp.hover_pos().map(to_img);
+            let edge = if self.overlay.is_some() { hp.and_then(|p| self.crop_hit(p)) } else { None };
+            let edges = self.crop_edit.as_ref().map(|c| c.edges).or(edge);
+            let icon = match edges {
+                Some([true, true, true, true]) => CursorIcon::Grabbing,
+                Some([l, t, r, b]) if (l && t) || (r && b) => CursorIcon::ResizeNwSe,
+                Some([l, t, r, b]) if (r && t) || (l && b) => CursorIcon::ResizeNeSw,
+                Some([l, _, r, _]) if l || r => CursorIcon::ResizeHorizontal,
+                Some(_) => CursorIcon::ResizeVertical,
+                None => match self.tool {
+                    Tool::Select if self.overlay.is_some() && hp.is_some_and(|p| self.st.crop.is_some_and(|c| c.contains(p))) => CursorIcon::Grab,
+                    Tool::Select => CursorIcon::Default,
+                    Tool::Text => CursorIcon::Text,
+                    _ => CursorIcon::Crosshair,
+                },
+            };
+            ctx.set_cursor_icon(icon);
+        }
+
+        let s = scale;
+        if let Some(h) = self.hidden.and_then(|h| self.st.anns.get(h)) {
+            preview(&painter, h, to_screen, s);
+        }
+        if let Some(d) = &self.draft {
+            preview(&painter, d, to_screen, s);
+        }
+        if let Some(i) = self.selected {
+            if let Some(a) = self.st.anns.get(i) {
+                let b = a.bounds(self.font.as_ref());
+                painter.rect_stroke(Rect::from_min_max(to_screen(b.min), to_screen(b.max)), 2.0, Stroke::new(1.5f32, Color32::from_rgb(80, 160, 255)));
+            }
+        }
+        if let Some(t) = &self.text {
+            let font = FontId::new(t.font_px * s, FontFamily::Name(FONT_FAMILY.into()));
+            let galley = painter.layout_no_wrap(t.text.clone(), font.clone(), t.color);
+            let p = to_screen(t.pos);
+            let h = font.size * 1.25;
+            let frame = Rect::from_min_size(p, vec2(galley.size().x.max(h * 0.5), galley.size().y.max(h))).expand(4.0);
+            painter.rect_stroke(frame, 2.0f32, Stroke::new(1.0f32, Color32::from_white_alpha(160)));
+            let caret_x = p.x + galley.rows.last().map_or(0.0, |r| r.rect.right());
+            let caret_y = p.y + galley.rows.last().map_or(0.0, |r| r.rect.top());
+            painter.galley(p, galley, t.color);
+            painter.line_segment([pos2(caret_x + 1.0, caret_y), pos2(caret_x + 1.0, caret_y + h * 0.9)], Stroke::new(1.5f32, t.color));
+        }
+
+        let crop = self.crop_draft.map(|(a, b)| Rect::from_two_pos(a, b)).or(self.st.crop);
+        if let (Some(ov), None) = (&self.overlay, crop) {
+            // Ещё ничего не выделено: всё притушено, монитор под курсором подсвечен.
+            let img_r = Rect::from_min_max(to_screen(Pos2::ZERO), to_screen(isz.to_pos2()));
+            painter.rect_filled(img_r, 0.0f32, Color32::from_black_alpha(110));
+            let hp = resp.hover_pos().map(to_img).unwrap_or(ov.cursor);
+            if let Some(m) = ov.monitor_at(hp).or(ov.monitor_at(ov.cursor)) {
+                let sm = Rect::from_min_max(to_screen(m.min), to_screen(m.max));
+                painter.rect_stroke(sm.shrink(1.0), 0.0f32, Stroke::new(2.0f32, Color32::from_rgb(80, 160, 255)));
+                let hint = "Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны  ·  Esc — выход";
+                let g = painter.layout_no_wrap(hint.into(), FontId::proportional(16.0), Color32::WHITE);
+                let r = Rect::from_center_size(sm.center(), g.size() + vec2(24.0, 16.0));
+                painter.rect_filled(r, 8.0f32, Color32::from_black_alpha(190));
+                painter.galley(r.min + vec2(12.0, 8.0), g, Color32::WHITE);
+            }
+        }
+        if let Some(c) = crop {
+            let sc = Rect::from_min_max(to_screen(c.min), to_screen(c.max));
+            let img_r = Rect::from_min_max(to_screen(Pos2::ZERO), to_screen(isz.to_pos2()));
+            let shade = Color32::from_black_alpha(150);
+            for r in [
+                Rect::from_min_max(img_r.min, pos2(img_r.max.x, sc.min.y)),
+                Rect::from_min_max(pos2(img_r.min.x, sc.max.y), img_r.max),
+                Rect::from_min_max(pos2(img_r.min.x, sc.min.y), pos2(sc.min.x, sc.max.y)),
+                Rect::from_min_max(pos2(sc.max.x, sc.min.y), pos2(img_r.max.x, sc.max.y)),
+            ] {
+                if r.is_positive() {
+                    painter.rect_filled(r, 0.0f32, shade);
+                }
+            }
+            painter.rect_stroke(sc, 0.0f32, Stroke::new(1.0f32, Color32::WHITE));
+            if self.overlay.is_some() && self.crop_draft.is_none() {
+                let hs = 4.0;
+                for p in [sc.left_top(), sc.center_top(), sc.right_top(), sc.left_center(), sc.right_center(), sc.left_bottom(), sc.center_bottom(), sc.right_bottom()] {
+                    let h = Rect::from_center_size(p, vec2(hs * 2.0, hs * 2.0));
+                    painter.rect_filled(h, 1.0f32, Color32::WHITE);
+                    painter.rect_stroke(h, 1.0f32, Stroke::new(1.0f32, Color32::from_rgb(80, 160, 255)));
+                }
+            }
+            painter.text(
+                sc.left_top() + vec2(4.0, -4.0),
+                Align2::LEFT_BOTTOM,
+                format!("{} × {}", c.width().round(), c.height().round()),
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    fn tool_button(&mut self, ui: &mut egui::Ui, t: Tool) {
+        let label = if self.overlay.is_some() && t == Tool::Crop { "Область" } else if self.overlay.is_some() && t == Tool::Select { "Двигать" } else { t.label() };
+        if crate::toolicons::tool_button(ui, t, self.tool == t, &format!("{label} ({})", t.key())) {
+            self.set_tool(t);
+        }
+    }
+
+    fn style_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        for c in PALETTE {
+            let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+            ui.painter().rect_filled(r, 4.0f32, c);
+            if self.color == c {
+                ui.painter().rect_stroke(r.expand(2.0), 5.0f32, Stroke::new(2.0f32, Color32::WHITE));
+            }
+            if resp.clicked() {
+                self.color = c;
+            }
+        }
+        ui.color_edit_button_srgba(&mut self.color).on_hover_text("Свой цвет");
+        ui.separator();
+        for (s, l) in [(Size::Small, "S"), (Size::Medium, "M"), (Size::Large, "L")] {
+            if ui.selectable_label(self.size == s, l).on_hover_text("Толщина/кегль: 1, 2, 3 или колесо мыши").clicked() {
+                self.size = s;
+            }
+        }
+        ui.checkbox(&mut self.fill, "Заливка").on_hover_text("F");
+        ui.separator();
+        if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Отменить")).on_hover_text("Ctrl+Z").clicked() {
+            self.undo();
+        }
+        if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Повторить")).on_hover_text("Ctrl+Y").clicked() {
+            self.redo();
+        }
+        ui.separator();
+        if ui.button("Копировать").on_hover_text("Ctrl+C или Enter").clicked() {
+            self.ui_copy(ctx, false);
+        }
+        if ui.button("Сохранить").on_hover_text("Ctrl+S — в «Изображения\\Screenshots»").clicked() {
+            self.ui_quick_save(ctx);
+        }
+        if ui.button("Сохранить как…").on_hover_text("Ctrl+Shift+S").clicked() {
+            self.ui_save_as(ctx);
+        }
+    }
+
+    /// Панели рядом с выделением, в пределах его монитора (как во Flameshot).
+    fn overlay_toolbar(&mut self, ctx: &egui::Context) {
+        let Some(ov) = &self.overlay else { return };
+        let ppp = ctx.pixels_per_point();
+        let (origin, scale) = self.view;
+        let to_screen = |p: Pos2| origin + p.to_vec2() * scale;
+        let Some(c) = self.crop_draft.is_none().then_some(self.st.crop).flatten() else { return };
+        let sc = Rect::from_min_max(to_screen(c.min), to_screen(c.max));
+        let mon = ov
+            .monitor_at(c.center())
+            .or_else(|| ov.monitors.iter().copied().max_by_key(|m| (m.intersect(c).area().max(0.0)) as i64))
+            .unwrap_or(Rect::from_min_size(Pos2::ZERO, self.image_size()));
+        let sm = Rect::from_min_max(to_screen(mon.min), to_screen(mon.max)).shrink(6.0);
+        let _ = ppp;
+        let gap = 8.0;
+        let size_of = |id: &str, def: Vec2| ctx.memory(|m| m.area_rect(egui::Id::new(id))).map_or(def, |r| r.size());
+
+        // Колонка инструментов: справа от выделения, иначе слева, иначе внутри.
+        let tsz = size_of("ov_tools", vec2(48.0, 420.0));
+        let mut tp = pos2(sc.max.x + gap, sc.min.y);
+        if tp.x + tsz.x > sm.max.x {
+            tp.x = if sc.min.x - gap - tsz.x >= sm.min.x { sc.min.x - gap - tsz.x } else { sc.max.x - gap - tsz.x };
+        }
+        tp.x = tp.x.clamp(sm.min.x, (sm.max.x - tsz.x).max(sm.min.x));
+        tp.y = tp.y.clamp(sm.min.y, (sm.max.y - tsz.y).max(sm.min.y));
+        egui::Area::new(egui::Id::new("ov_tools")).fixed_pos(tp).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                ui.vertical(|ui| {
+                    for t in Tool::ALL {
+                        self.tool_button(ui, t);
+                    }
+                });
+            });
+        });
+
+        // Строка стиля и действий: под выделением, иначе над ним, иначе внутри снизу.
+        let max_w = sm.width();
+        let ssz = size_of("ov_style", vec2(max_w.min(820.0), 40.0));
+        let mut sp = pos2(sc.center().x - ssz.x / 2.0, sc.max.y + gap);
+        if sp.y + ssz.y > sm.max.y {
+            sp.y = if sc.min.y - gap - ssz.y >= sm.min.y { sc.min.y - gap - ssz.y } else { sc.max.y - gap - ssz.y };
+        }
+        sp.x = sp.x.clamp(sm.min.x, (sm.max.x - ssz.x).max(sm.min.x));
+        sp.y = sp.y.clamp(sm.min.y, (sm.max.y - ssz.y).max(sm.min.y));
+        egui::Area::new(egui::Id::new("ov_style")).fixed_pos(sp).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(max_w - 20.0);
+                ui.horizontal_wrapped(|ui| self.style_row(ui, ctx));
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        if self.overlay.is_some() {
+            self.overlay_toolbar(ctx);
+            self.toast_area(ctx);
+            return;
+        }
+        egui::Area::new("tools".into()).anchor(Align2::CENTER_TOP, vec2(0.0, 10.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                ui.horizontal(|ui| {
+                    for t in Tool::ALL {
+                        self.tool_button(ui, t);
+                    }
+                });
+            });
+        });
+        egui::Area::new("style".into()).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.style_row(ui, ctx);
+                    ui.separator();
+                    if ui.button("Открыть…").on_hover_text("Ctrl+O; Ctrl+V — вставить из буфера").clicked() {
+                        self.open_dialog();
+                    }
+                });
+            });
+        });
+        self.toast_area(ctx);
+    }
+
+    fn toast_area(&mut self, ctx: &egui::Context) {
+        if let Some((msg, t)) = &self.toast {
+            if t.elapsed() < Duration::from_millis(2500) {
+                let area = egui::Area::new("toast".into()).interactable(false).order(egui::Order::Tooltip);
+                let area = match self.overlay.as_ref().and_then(|o| o.monitor_at(o.cursor)) {
+                    Some(m) => {
+                        let (origin, scale) = self.view;
+                        area.pivot(Align2::CENTER_BOTTOM).fixed_pos(origin + vec2(m.center().x, m.max.y) * scale - vec2(0.0, 60.0))
+                    }
+                    None => area.anchor(Align2::CENTER_BOTTOM, vec2(0.0, -64.0)),
+                };
+                area.show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(msg.as_str()));
+                });
+                ctx.request_repaint_after(Duration::from_millis(200));
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.hwnd.is_none() {
+            self.hwnd = window_handle(frame);
+        }
+        if let Some(ov) = self.overlay.as_mut() {
+            // Окно без рамки точно на весь рабочий стол в физических пикселях. Повторяем
+            // несколько кадров: при переходе на монитор с другим DPI winit сам меняет размер.
+            if ov.frames < 90 && !ov.keep_window {
+                ov.frames += 1;
+                if let Some(hwnd) = window_handle(frame) {
+                    let placed = crate::capture::place_window(hwnd, ov.origin.0, ov.origin.1, ov.size.0 as i32, ov.size.1 as i32);
+                    if placed && !ov.focused && ov.frames > 3 {
+                        crate::capture::focus_window(hwnd);
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        ov.focused = true;
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(not(windows))]
+        self.poll_save(ctx);
+        crate::script::tick(self, ctx);
+        self.handle_keys(ctx);
+        self.update_texture(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.canvas(ui));
+        if self.dirty || self.partial.is_some() {
+            self.update_texture(ctx);
+            ctx.request_repaint();
+        }
+        self.toolbar(ctx);
+        if self.opts.fullscreen {
+            // ничего: полноэкранный режим задаётся при создании окна
+        }
+    }
+}
+
+fn window_handle(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn snap_angle(a: Pos2, p: Pos2) -> Pos2 {
+    let d = p - a;
+    let step = std::f32::consts::PI / 12.0; // 15°
+    let ang = (d.y.atan2(d.x) / step).round() * step;
+    a + vec2(ang.cos(), ang.sin()) * d.length()
+}
+
+fn square(a: Pos2, p: Pos2) -> Pos2 {
+    let d = p - a;
+    let m = d.x.abs().max(d.y.abs());
+    a + vec2(m * d.x.signum(), m * d.y.signum())
+}
+
+/// Превью незавершённой/перемещаемой фигуры средствами egui (быстро, без перерисовки 4K-текстуры).
+fn preview(painter: &egui::Painter, a: &Annotation, to: impl Fn(Pos2) -> Pos2, s: f32) {
+    let st = Stroke::new((a.width * s).max(1.0), a.color);
+    match &a.shape {
+        Shape::Line { a: p, b } => {
+            painter.line_segment([to(*p), to(*b)], st);
+        }
+        Shape::Arrow { a: p, b } => {
+            if let Some([tip, l, r, back]) = model::arrow_head(*p, *b, a.width) {
+                painter.line_segment([to(*p), to(back)], st);
+                painter.add(EShape::convex_polygon(vec![to(tip), to(l), to(r)], a.color, Stroke::NONE));
+            }
+        }
+        Shape::Rect { a: p, b, fill } => {
+            let r = Rect::from_two_pos(to(*p), to(*b));
+            if *fill {
+                painter.rect_filled(r, 0.0f32, a.color);
+            } else {
+                painter.rect_stroke(r, 0.0f32, st);
+            }
+        }
+        Shape::Ellipse { a: p, b, fill } => {
+            let r = Rect::from_two_pos(to(*p), to(*b));
+            if *fill {
+                painter.add(EShape::ellipse_filled(r.center(), r.size() / 2.0, a.color));
+            } else {
+                painter.add(EShape::ellipse_stroke(r.center(), r.size() / 2.0, st));
+            }
+        }
+        Shape::Brush { pts } => {
+            let v: Vec<Pos2> = pts.iter().map(|p| to(*p)).collect();
+            if v.len() == 1 {
+                painter.circle_filled(v[0], st.width / 2.0, a.color);
+            } else {
+                painter.add(EShape::line(v, st));
+            }
+        }
+        Shape::Highlight { a: p, b } => {
+            painter.rect_filled(Rect::from_two_pos(to(*p), to(*b)), 0.0, model::highlight_color(a.color));
+        }
+        Shape::Blur { a: p, b } | Shape::Pixelate { a: p, b } => {
+            let r = Rect::from_two_pos(to(*p), to(*b));
+            painter.rect_filled(r, 0.0f32, Color32::from_gray(128).gamma_multiply(0.5));
+            painter.rect_stroke(r, 0.0f32, Stroke::new(1.0f32, Color32::WHITE));
+        }
+        Shape::Marker { c, n } => {
+            let rad = model::marker_radius(a.font_px) * s;
+            painter.circle_filled(to(*c), rad, a.color);
+            painter.text(to(*c), Align2::CENTER_CENTER, n.to_string(), FontId::new(a.font_px * 0.9 * s, FontFamily::Name(FONT_FAMILY.into())), model::contrast(a.color));
+        }
+        Shape::Text { pos, text } => {
+            painter.text(to(*pos), Align2::LEFT_TOP, text, FontId::new(a.font_px * s, FontFamily::Name(FONT_FAMILY.into())), a.color);
+        }
+    }
+}

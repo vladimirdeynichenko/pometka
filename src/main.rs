@@ -1,0 +1,231 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Pometka — снимки экрана с выделением области и пометками.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod capture;
+mod icon;
+#[cfg(target_os = "linux")]
+mod linux;
+mod model;
+mod script;
+mod toolicons;
+#[cfg(windows)]
+mod tray;
+
+use std::io::Read;
+
+use eframe::egui::{pos2, Rect};
+
+const HELP: &str = "\
+Pometka — снимки экрана с выделением области и пометками
+
+Без аргументов: снимок всех мониторов и выделение области поверх экрана
+(тянуть мышью — область, клик — весь монитор, Ctrl+A — все экраны).
+На Wayland область выбирается системным диалогом, затем открывается редактор.
+
+  -f, --filename ФАЙЛ        открыть картинку в окне редактора (\"-\" — читать из stdin)
+  -o, --output-filename ШАБЛОН  имя для Ctrl+S (strftime), по умолчанию
+                             pometka-%Y-%m-%d_%H-%M-%S.png в «Изображения/Screenshots»
+      --delay СЕК            задержка перед снимком
+      --fullscreen           открыть файл на весь экран
+      --early-exit           закрыться после копирования или сохранения
+      --tray                 фоновый режим: снимок по Print Screen (Windows — значок
+                             в трее; Linux — X11; на Wayland назначьте клавишу
+                             команде pometka в настройках окружения)
+      --quit-tray            закрыть фоновый режим
+      --demo ШxВ             тестовая картинка вместо снимка (для проверки)
+      --demo-overlay ШxВ     тестовый «рабочий стол» из двух мониторов в обычном окне
+  -h, --help
+";
+
+fn demo_image(w: u32, h: u32) -> image::RgbaImage {
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let cell = ((x / 64) + (y / 64)) % 2 == 0;
+        let r = (x * 255 / w.max(1)) as u8;
+        let g = (y * 255 / h.max(1)) as u8;
+        let b = if cell { 200 } else { 120 };
+        // тонкая сетка через каждые 8 пикселей — видно, мылится ли 1:1
+        if x % 8 == 0 || y % 8 == 0 {
+            image::Rgba([255, 255, 255, 255])
+        } else {
+            image::Rgba([r, g, b, 255])
+        }
+    })
+}
+
+fn parse_size(spec: &str) -> (u32, u32) {
+    spec.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((3840, 2160))
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("pometka: {msg}");
+    #[cfg(not(debug_assertions))]
+    {
+        rfd::MessageDialog::new().set_title("Pometka").set_description(msg).set_level(rfd::MessageLevel::Error).show();
+    }
+    std::process::exit(1)
+}
+
+fn main() {
+    let mut args = pico_args::Arguments::from_env();
+    if args.contains(["-h", "--help"]) {
+        print!("{HELP}");
+        return;
+    }
+    #[cfg(windows)]
+    use tray as background;
+    #[cfg(target_os = "linux")]
+    use linux as background;
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        if args.contains("--quit-tray") {
+            background::quit();
+            return;
+        }
+        if args.contains("--tray") {
+            if let Err(e) = background::run() {
+                fail(&format!("фоновый режим: {e}"));
+            }
+            return;
+        }
+    }
+    // Служебное: значок программы в PNG (для пакета Linux и картинок README).
+    if let Ok(Some(p)) = args.opt_value_from_str::<_, String>("--write-icon") {
+        let n = 256;
+        let img = image::RgbaImage::from_raw(n as u32, n as u32, icon::render(n)).expect("значок");
+        img.save(&p).unwrap_or_else(|e| fail(&format!("{p}: {e}")));
+        return;
+    }
+    let file: Option<String> = args.opt_value_from_str(["-f", "--filename"]).unwrap_or(None);
+    let output: Option<String> = args.opt_value_from_str(["-o", "--output-filename"]).unwrap_or(None);
+    let delay: Option<f32> = args.opt_value_from_str("--delay").unwrap_or(None);
+    let fullscreen = args.contains("--fullscreen");
+    let mut early_exit = args.contains("--early-exit");
+    let demo: Option<String> = args.opt_value_from_str("--demo").unwrap_or(None);
+    let demo_overlay: Option<String> = args.opt_value_from_str("--demo-overlay").unwrap_or(None);
+
+    capture::make_dpi_aware();
+    #[cfg(windows)]
+    if args.contains("--diag") {
+        let d = capture::diag();
+        print!("{d}");
+        let _ = std::fs::write(std::env::temp_dir().join("pometka-diag.txt"), d);
+        return;
+    }
+
+    let mut overlay: Option<app::Overlay> = None;
+    let img = if let Some(spec) = demo {
+        let (w, h) = parse_size(&spec);
+        demo_image(w, h)
+    } else if let Some(spec) = demo_overlay {
+        let (w, h) = parse_size(&spec);
+        let half = (w / 2) as f32;
+        overlay = Some(app::Overlay {
+            origin: (0, 0),
+            size: (w, h),
+            monitors: vec![
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(half, h as f32)),
+                Rect::from_min_max(pos2(half, 0.0), pos2(w as f32, h as f32)),
+            ],
+            cursor: pos2(half * 1.5, h as f32 / 2.0),
+            keep_window: std::env::var_os("POMETKA_DEMO_PLACE").is_none(),
+            frames: 0,
+            focused: false,
+        });
+        // Для скриншотов README: подложить готовую картинку вместо тестовой сетки.
+        match std::env::var_os("POMETKA_DEMO_IMAGE") {
+            Some(p) => image::open(p).map(|i| i.to_rgba8()).unwrap_or_else(|_| demo_image(w, h)),
+            None => demo_image(w, h),
+        }
+    } else if let Some(f) = &file {
+        let loaded = if f == "-" {
+            let mut buf = Vec::new();
+            std::io::stdin().read_to_end(&mut buf).map_err(|e| e.to_string()).and_then(|_| image::load_from_memory(&buf).map_err(|e| e.to_string()))
+        } else {
+            image::open(f).map_err(|e| e.to_string())
+        };
+        loaded.unwrap_or_else(|e| fail(&format!("не удалось открыть {f}: {e}"))).to_rgba8()
+    } else {
+        if let Some(d) = delay {
+            std::thread::sleep(std::time::Duration::from_secs_f32(d));
+        }
+        let desk = capture::capture_desktop().unwrap_or_else(|e| fail(&e));
+        let (w, h) = desk.image.dimensions();
+        early_exit = true;
+        if !desk.overlay {
+            // Wayland: область уже выбрана системным диалогом — сразу редактор.
+            desk.image
+        } else {
+        overlay = Some(app::Overlay {
+            origin: desk.origin,
+            size: (w, h),
+            monitors: desk.monitors.iter().map(|m| Rect::from_min_max(pos2(m[0] as f32, m[1] as f32), pos2(m[2] as f32, m[3] as f32))).collect(),
+            cursor: pos2(desk.cursor.0 as f32, desk.cursor.1 as f32),
+            keep_window: false,
+            frames: 0,
+            focused: false,
+        });
+        desk.image
+        }
+    };
+
+    let (w, h) = img.dimensions();
+    let mut vp = eframe::egui::ViewportBuilder::default()
+        .with_title(format!("Pometka — {w}×{h}"))
+        .with_app_id("pometka")
+        .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }));
+    match &overlay {
+        #[cfg(target_os = "linux")]
+        Some(ov) if !ov.keep_window => {
+            // X11: окно без рамки сразу на весь рабочий стол. Масштаб winit = 1,
+            // чтобы логические координаты совпали с физическими пикселями снимка.
+            std::env::set_var("WINIT_X11_SCALE_FACTOR", "1");
+            vp = vp
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_position([ov.origin.0 as f32, ov.origin.1 as f32])
+                .with_inner_size([w as f32, h as f32]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(ov) if !ov.keep_window => {
+            // Точное положение и размер (в физических пикселях) выставляются через Win32
+            // на первом кадре, пока окно ещё не показано.
+            let _ = ov;
+            vp = vp
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_always_on_top()
+                .with_taskbar(false)
+                .with_position([0.0, 0.0])
+                .with_inner_size([w as f32 / 2.0, h as f32 / 2.0]);
+        }
+        Some(_) => {
+            vp = vp.with_inner_size([w as f32 / 1.5, h as f32 / 1.5]).with_resizable(false);
+        }
+        None => {
+            vp = vp.with_min_inner_size([480.0, 320.0]);
+            vp = if fullscreen { vp.with_fullscreen(true) } else { vp.with_inner_size([1280.0, 800.0]) };
+        }
+    }
+
+    let opts = app::Options {
+        output: output.unwrap_or_else(|| "pometka-%Y-%m-%d_%H-%M-%S.png".into()),
+        early_exit,
+        fullscreen,
+        overlay,
+    };
+    let script = script::Script::from_env();
+    let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
+        fail(&format!("не удалось открыть окно: {e}"));
+    }
+}

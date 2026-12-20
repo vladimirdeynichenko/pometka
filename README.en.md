@@ -1,0 +1,118 @@
+<p align="center">
+  <img src="docs/banner-en.png" alt="Pometka — crisp 4K screenshots with selection and markup" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><img src="https://img.shields.io/github/v/release/vladimirdeynichenko/pometka?label=release&color=e11d48" alt="Release"></a>
+  <a href="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml"><img src="https://github.com/vladimirdeynichenko/pometka/actions/workflows/ci.yml/badge.svg" alt="Build"></a>
+  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20Linux-555?logo=rust&logoColor=white" alt="Windows · Linux">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-2ea44f" alt="License MPL-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">Русский</a> · <b>English</b>
+</p>
+
+**Pometka** is a screenshot tool. Press Print Screen, select an area on any monitor,
+add arrows, boxes, text or blur, and copy the result to the clipboard or save it to a file.
+
+Screenshots are taken at the screen's physical resolution, so text stays sharp on 4K
+monitors with 150–200 % scaling. Pometka is written in Rust and ships as a single file
+(about 7 MB on Windows and 15 MB on Linux), with no browser engine and no background services.
+
+<p align="center">
+  <a href="https://github.com/vladimirdeynichenko/pometka/releases/latest"><b>⬇ Download Pometka</b></a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/detail.webp" alt="Pometka: a selected area with annotations and toolbars" width="100%">
+</p>
+
+## Features
+
+### Capture
+- **Print Screen** opens a capture instantly: a background process takes the key before the Windows 11 Snipping Tool does.
+- **All monitors at once**, including mixed scaling. A selection can span several screens.
+- **Select an area with the mouse.** A click selects the monitor under the cursor, Ctrl+A selects all screens.
+  The selection has handles; arrow keys move it by 1 pixel, Shift+arrows resize it.
+- **Toolbars next to the selection**: tools on the side, colors and actions below.
+
+### Annotations
+- Brush, line, arrow, rectangle, ellipse, text, numbered markers 1, 2, 3…
+- Highlighter for text, blur and pixelate to hide sensitive data.
+- 8 colors plus any custom one, three sizes, filled shapes. Shift snaps lines to 15° and makes shapes regular.
+- Any annotation can be selected, moved or deleted. Unlimited undo and redo.
+
+### Output
+- **Enter** copies to the clipboard and closes. **Ctrl+S** saves to Pictures/Screenshots.
+- **Ctrl+Shift+S** saves as PNG, JPEG or WebP.
+- Open any image (`pometka -f file.png`) or paste one from the clipboard to annotate it.
+
+<p align="center">
+  <img src="docs/screenshots/editor.webp" alt="Pometka: the editor with highlighter, pixelate and an arrow" width="100%">
+</p>
+
+## Installation
+
+### Windows 10 and 11
+Download `Pometka-<version>-Setup.exe` from the [releases page](https://github.com/vladimirdeynichenko/pometka/releases/latest).
+The installer needs no administrator rights. It enables Print Screen capture (tray icon and autostart),
+adds a Start menu shortcut with Ctrl+Alt+S and, optionally, an "Annotate in Pometka" item to the image context menu.
+
+### Linux
+Download `pometka-<version>-linux-x86_64.tar.gz`, extract it and run `./install.sh`.
+Pometka is installed into `~/.local` for the current user; to remove it, run `./install.sh --uninstall`.
+
+- **X11** works like Windows: the selection covers all monitors and a background process handles Print Screen (it is added to autostart).
+- **Wayland** does not let applications read the screen directly. The system portal takes the screenshot
+  (GNOME and KDE show their own area picker), and the image then opens in the Pometka editor.
+  Bind the Print Screen key to the `pometka` command in your keyboard settings.
+
+Pometka needs the OpenGL and xkbcommon libraries, which any distribution with a desktop environment already has.
+
+## Keys
+
+| Tool | Key | | Action | Keys |
+|---|---|---|---|---|
+| Select and move | P | | Copy | Ctrl+C |
+| Area (crop) | C | | Copy and close | Enter |
+| Brush | B | | Save | Ctrl+S |
+| Line | I | | Save as | Ctrl+Shift+S |
+| Arrow | Z | | Undo / redo | Ctrl+Z / Ctrl+Y |
+| Rectangle | R | | Delete annotation | Del |
+| Ellipse | E | | Size S / M / L | 1 / 2 / 3, mouse wheel |
+| Text | T | | Fill | F |
+| Numbered marker | M | | All screens | Ctrl+A |
+| Highlighter | G | | Exit | Esc |
+| Blur | U | | Open file | Ctrl+O |
+| Pixelate | X | | Paste image | Ctrl+V |
+
+The interface is in Russian for now.
+
+## Command line
+
+```
+pometka                     capture the screen and select an area
+pometka -f image.png        open a file in the editor (-f - reads stdin)
+pometka -o PATTERN          file name for Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
+pometka --delay 3           capture after 3 seconds
+pometka --tray              background mode with the Print Screen key
+pometka --quit-tray         stop background mode
+```
+
+## Building from source
+
+Requires [Rust](https://rustup.rs) 1.80 or newer.
+
+```
+cargo build --release
+```
+
+- **Windows installer** (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)): `powershell -File installer\build.ps1`, output in `dist\`.
+- **Linux archive**: `bash scripts/linux/package.sh`, output in `dist/`.
+- **README screenshots and banners** are rendered by the scripts in `scripts/docs` from a synthetic picture; no real screen is captured.
+
+## License
+
+Pometka © 2026 Vladimir Deynichenko, released under the [Mozilla Public License 2.0](LICENSE).
+Licenses of the bundled libraries are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
