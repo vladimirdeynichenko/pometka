@@ -107,3 +107,101 @@ pub fn paint(p: &egui::Painter, r: Rect, tool: Tool, c: Color32) {
         }
     }
 }
+
+/// Действия строки стиля: показываются иконками вместо подписей.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Action {
+    /// Толщина: 0, 1, 2 — S, M, L.
+    Size(u8),
+    Fill,
+    Undo,
+    Redo,
+    Copy,
+    Save,
+    SaveAs,
+    Open,
+}
+
+/// Кнопка-иконка 28×28 для действия. Возвращает true при клике.
+pub fn action_button(ui: &mut egui::Ui, action: Action, selected: bool, enabled: bool, tip: &str) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let vis = ui.style().interact_selectable(&resp, selected);
+    if enabled && (selected || resp.hovered()) {
+        ui.painter().rect_filled(rect, 6.0f32, vis.weak_bg_fill);
+    }
+    let fg = if !enabled {
+        ui.visuals().weak_text_color().gamma_multiply(0.6)
+    } else if selected {
+        ui.visuals().selection.stroke.color
+    } else {
+        vis.fg_stroke.color
+    };
+    paint_action(ui.painter(), rect.shrink(6.0), action, fg);
+    let resp = resp.on_hover_text(tip);
+    enabled && resp.clicked()
+}
+
+/// Изогнутая стрелка «отменить»; `mirror` — зеркально, «повторить».
+fn curved_arrow(p: &egui::Painter, r: Rect, c: Color32, mirror: bool) {
+    let f = |x: f32, y: f32| if mirror { at(r, 1.0 - x, y) } else { at(r, x, y) };
+    let mut pts = vec![f(0.3, 0.9)];
+    // правая полудуга снизу вверх
+    for i in 0..=12 {
+        let a = std::f32::consts::FRAC_PI_2 - std::f32::consts::PI * i as f32 / 12.0;
+        pts.push(f(0.55 + 0.35 * a.cos(), 0.575 + 0.325 * a.sin()));
+    }
+    pts.push(f(0.2, 0.25));
+    p.add(Shape::line(pts, Stroke::new(1.8f32, c)));
+    p.add(Shape::convex_polygon(vec![f(0.0, 0.25), f(0.28, 0.05), f(0.28, 0.45)], c, Stroke::NONE));
+}
+
+pub fn paint_action(p: &egui::Painter, r: Rect, action: Action, c: Color32) {
+    let st = Stroke::new(1.6f32, c);
+    match action {
+        Action::Size(n) => {
+            p.circle_filled(r.center(), [2.0, 3.5, 5.5][n.min(2) as usize], c);
+        }
+        Action::Fill => {
+            let b = Rect::from_min_max(at(r, 0.05, 0.05), at(r, 0.95, 0.95));
+            p.rect_filled(b, 2.0f32, c.gamma_multiply(0.45));
+            p.rect_stroke(b, 2.0f32, st);
+        }
+        Action::Undo => curved_arrow(p, r, c, false),
+        Action::Redo => curved_arrow(p, r, c, true),
+        Action::Copy => {
+            p.rect_stroke(Rect::from_min_max(at(r, 0.3, 0.0), at(r, 1.0, 0.7)), 2.0f32, st);
+            p.add(Shape::line(vec![at(r, 0.15, 0.3), at(r, 0.0, 0.3), at(r, 0.0, 1.0), at(r, 0.7, 1.0), at(r, 0.7, 0.85)], st));
+        }
+        Action::Save => {
+            // стрелка вниз в лоток — «сохранить сразу»
+            p.line_segment([at(r, 0.5, 0.0), at(r, 0.5, 0.55)], Stroke::new(1.8f32, c));
+            p.add(Shape::convex_polygon(vec![at(r, 0.5, 0.72), at(r, 0.22, 0.4), at(r, 0.78, 0.4)], c, Stroke::NONE));
+            p.add(Shape::line(vec![at(r, 0.0, 0.6), at(r, 0.0, 1.0), at(r, 1.0, 1.0), at(r, 1.0, 0.6)], st));
+        }
+        Action::SaveAs => {
+            // дискета
+            p.add(Shape::closed_line(
+                vec![at(r, 0.0, 0.0), at(r, 0.78, 0.0), at(r, 1.0, 0.22), at(r, 1.0, 1.0), at(r, 0.0, 1.0)],
+                st,
+            ));
+            p.rect_stroke(Rect::from_min_max(at(r, 0.22, 0.0), at(r, 0.7, 0.3)), 0.0f32, st);
+            p.rect_filled(Rect::from_min_max(at(r, 0.2, 0.55), at(r, 0.8, 1.0)), 1.0f32, c);
+        }
+        Action::Open => {
+            // папка
+            p.add(Shape::closed_line(
+                vec![
+                    at(r, 0.0, 0.1),
+                    at(r, 0.38, 0.1),
+                    at(r, 0.5, 0.25),
+                    at(r, 1.0, 0.25),
+                    at(r, 1.0, 0.95),
+                    at(r, 0.0, 0.95),
+                ],
+                st,
+            ));
+            p.line_segment([at(r, 0.0, 0.4), at(r, 1.0, 0.4)], st);
+        }
+    }
+}

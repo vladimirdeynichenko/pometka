@@ -1066,28 +1066,35 @@ impl App {
         }
         ui.color_edit_button_srgba(&mut self.color).on_hover_text("Свой цвет");
         ui.separator();
-        for (s, l) in [(Size::Small, "S"), (Size::Medium, "M"), (Size::Large, "L")] {
-            if ui.selectable_label(self.size == s, l).on_hover_text("Толщина/кегль: 1, 2, 3 или колесо мыши").clicked() {
+        use crate::toolicons::{action_button, Action};
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (n, s, l) in [(0, Size::Small, "Тонкая"), (1, Size::Medium, "Средняя"), (2, Size::Large, "Толстая")] {
+            if action_button(ui, Action::Size(n), self.size == s, true, &format!("{l} линия, кегль текста — {} или колесо мыши", n + 1)) {
                 self.size = s;
             }
         }
-        ui.checkbox(&mut self.fill, "Заливка").on_hover_text("F");
+        if action_button(ui, Action::Fill, self.fill, true, "Заливка фигур — F") {
+            self.fill = !self.fill;
+        }
         ui.separator();
-        if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Отменить")).on_hover_text("Ctrl+Z").clicked() {
+        if action_button(ui, Action::Undo, false, !self.undo.is_empty(), "Отменить — Ctrl+Z") {
             self.undo();
         }
-        if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Повторить")).on_hover_text("Ctrl+Y").clicked() {
+        if action_button(ui, Action::Redo, false, !self.redo.is_empty(), "Повторить — Ctrl+Y") {
             self.redo();
         }
         ui.separator();
-        if ui.button("Копировать").on_hover_text("Ctrl+C или Enter").clicked() {
+        if action_button(ui, Action::Copy, false, true, "Копировать — Ctrl+C, Enter копирует и закрывает") {
             self.ui_copy(ctx, false);
         }
-        if ui.button("Сохранить").on_hover_text("Ctrl+S — в «Изображения\\Screenshots»").clicked() {
+        if action_button(ui, Action::Save, false, true, "Сохранить в «Изображения/Screenshots» — Ctrl+S") {
             self.ui_quick_save(ctx);
         }
-        if ui.button("Сохранить как…").on_hover_text("Ctrl+Shift+S").clicked() {
+        if action_button(ui, Action::SaveAs, false, true, "Сохранить как… — Ctrl+Shift+S") {
             self.ui_save_as(ctx);
+        }
+        if action_button(ui, Action::Open, false, true, "Открыть картинку — Ctrl+O; Ctrl+V — вставить из буфера") {
+            self.open_dialog();
         }
     }
 
@@ -1164,10 +1171,6 @@ impl App {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     self.style_row(ui, ctx);
-                    ui.separator();
-                    if ui.button("Открыть…").on_hover_text("Ctrl+O; Ctrl+V — вставить из буфера").clicked() {
-                        self.open_dialog();
-                    }
                 });
             });
         });
