@@ -45,6 +45,18 @@ pub struct Overlay {
     pub focused: bool,
 }
 
+/// Linux: поток, который держит скопированную картинку в буфере обмена.
+#[cfg(target_os = "linux")]
+static CLIPBOARD_HOLD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Linux: после закрытия окна дождаться, пока буфер не займёт другая программа.
+pub fn wait_clipboard() {
+    #[cfg(target_os = "linux")]
+    if let Some(h) = CLIPBOARD_HOLD.lock().unwrap().take() {
+        let _ = h.join();
+    }
+}
+
 impl Overlay {
     fn monitor_at(&self, p: Pos2) -> Option<Rect> {
         self.monitors.iter().copied().find(|m| m.contains(p))
@@ -220,6 +232,11 @@ impl App {
         (14.0 + 10.0 * self.size.mul()) * self.res
     }
 
+    /// Кегль номерка: компактнее текста (на «средней» толщине кружок около 36 px).
+    fn marker_px(&self) -> f32 {
+        (12.0 + 6.0 * self.size.mul()) * self.res
+    }
+
     /// Толщина маркера: заметно толще кисти, примерно в строку текста.
     fn highlight_width(&self) -> f32 {
         (14.0 + 8.0 * self.size.mul()) * self.res
@@ -329,7 +346,8 @@ impl App {
             Tool::Pixelate => self.draft = Some(self.annotation(Shape::Pixelate { a: p, b: p })),
             Tool::Marker => {
                 let n = self.st.anns.iter().filter(|a| matches!(a.shape, Shape::Marker { .. })).count() as u32 + 1;
-                let a = self.annotation(Shape::Marker { c: p, n });
+                let mut a = self.annotation(Shape::Marker { c: p, n });
+                a.font_px = self.marker_px();
                 self.commit(a);
             }
             Tool::Text => {
@@ -709,17 +727,19 @@ impl App {
         #[cfg(target_os = "linux")]
         if closing && self.script.is_none() {
             // В X11 и Wayland содержимое буфера отдаёт процесс-владелец: если сразу выйти,
-            // вставлять будет нечего. Окно прячем, а процесс ждёт в фоне, пока буфер
-            // не займёт другая программа.
+            // вставлять будет нечего. Окно закрываем сразу (спрятать его на Wayland нельзя),
+            // а буфер держит отдельный поток, пока его не займёт другая программа;
+            // main дожидается потока (wait_clipboard).
             let img = self.export();
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            std::thread::spawn(move || {
+            let h = std::thread::spawn(move || {
                 use arboard::SetExtLinux;
                 let (w, h) = img.dimensions();
                 let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: img.into_raw().into() };
                 let res = arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data));
                 std::process::exit(if res.is_ok() { 0 } else { 1 });
             });
+            *CLIPBOARD_HOLD.lock().unwrap() = Some(h);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         if closing {

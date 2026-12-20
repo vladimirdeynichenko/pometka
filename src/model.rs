@@ -377,7 +377,7 @@ pub fn measure_text(font: &FontArc, text: &str, px: f32) -> Vec2 {
 }
 
 /// Насколько утолщать цифры номерка (доля кегля).
-pub const MARKER_BOLD: f32 = 0.045;
+pub const MARKER_BOLD: f32 = 0.022;
 
 /// Текст, левый верхний угол в `pos`.
 pub fn draw_text(pm: &mut Pixmap, font: &FontArc, pos: Pos2, text: &str, px: f32, color: Color32) {

@@ -280,6 +280,7 @@ fn main() {
     if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
         fail(&format!("не удалось открыть окно: {e}"));
     }
+    app::wait_clipboard();
 }
 
 /// Сеанс Wayland (на других системах — нет).
