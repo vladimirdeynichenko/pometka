@@ -8,9 +8,23 @@ bin="$HOME/.local/bin"; apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
 autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 
+# Обновить кэши меню и значков. Без этого GTK, у которого в ~/.local/share/icons/hicolor
+# уже есть icon-theme.cache (его создают другие программы), не увидит новый значок
+# и покажет стандартную шестерёнку; KDE берёт меню из своего кэша sycoca.
+refresh() {
+  local hicolor="${icons%/256x256/apps}"
+  touch "$hicolor" 2>/dev/null || true
+  command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -f -t "$hicolor" 2>/dev/null || true
+  command -v update-desktop-database >/dev/null && update-desktop-database -q "$apps" 2>/dev/null || true
+  for k in kbuildsycoca6 kbuildsycoca5; do
+    if command -v "$k" >/dev/null; then "$k" --noincremental >/dev/null 2>&1 || true; break; fi
+  done
+}
+
 if [[ "${1:-}" == "--uninstall" ]]; then
   "$bin/pometka" --quit-tray 2>/dev/null || true
   rm -f "$bin/pometka" "$apps/pometka.desktop" "$icons/pometka.png" "$autostart/pometka-tray.desktop"
+  refresh
   echo "Pometka удалена."
   exit 0
 fi
@@ -19,7 +33,7 @@ mkdir -p "$bin" "$apps" "$icons"
 install -m 755 "$here/pometka" "$bin/pometka"
 install -m 644 "$here/pometka.png" "$icons/pometka.png"
 sed "s|^Exec=pometka|Exec=$bin/pometka|" "$here/pometka.desktop" > "$apps/pometka.desktop"
-command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
+refresh
 
 if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
   echo "Pometka установлена в $bin."
@@ -32,6 +46,7 @@ else
 Type=Application
 Name=Pometka (Print Screen)
 Exec=$bin/pometka --tray
+Icon=pometka
 X-GNOME-Autostart-enabled=true
 NoDisplay=true
 EOD
