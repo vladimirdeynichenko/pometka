@@ -67,7 +67,7 @@ impl Tool {
             Tool::Crop => "C",
             Tool::Brush => "B",
             Tool::Line => "I",
-            Tool::Arrow => "Z",
+            Tool::Arrow => "A",
             Tool::Rect => "R",
             Tool::Ellipse => "E",
             Tool::Text => "T",
@@ -103,7 +103,8 @@ pub enum Shape {
     Rect { a: Pos2, b: Pos2, fill: bool },
     Ellipse { a: Pos2, b: Pos2, fill: bool },
     Brush { pts: Vec<Pos2> },
-    Highlight { a: Pos2, b: Pos2 },
+    /// Маркер: толстая полупрозрачная линия от руки.
+    Highlight { pts: Vec<Pos2> },
     Marker { c: Pos2, n: u32 },
     Text { pos: Pos2, text: String },
     Blur { a: Pos2, b: Pos2 },
@@ -133,10 +134,9 @@ impl Annotation {
             | Shape::Arrow { a, b }
             | Shape::Rect { a, b, .. }
             | Shape::Ellipse { a, b, .. }
-            | Shape::Highlight { a, b }
             | Shape::Blur { a, b }
-            | Shape::Pixelate { a, b } => norm(*a, *b).expand(pad + if matches!(self.shape, Shape::Arrow { .. }) { self.width * 3.0 } else { 0.0 }),
-            Shape::Brush { pts } => {
+            | Shape::Pixelate { a, b } => norm(*a, *b).expand(pad + if matches!(self.shape, Shape::Arrow { .. }) { self.width * 1.5 + 5.0 } else { 0.0 }),
+            Shape::Brush { pts } | Shape::Highlight { pts } => {
                 let mut r = Rect::NOTHING;
                 for p in pts {
                     r.extend_with(*p);
@@ -157,13 +157,12 @@ impl Annotation {
             | Shape::Arrow { a, b }
             | Shape::Rect { a, b, .. }
             | Shape::Ellipse { a, b, .. }
-            | Shape::Highlight { a, b }
             | Shape::Blur { a, b }
             | Shape::Pixelate { a, b } => {
                 *a += d;
                 *b += d;
             }
-            Shape::Brush { pts } => pts.iter_mut().for_each(|p| *p += d),
+            Shape::Brush { pts } | Shape::Highlight { pts } => pts.iter_mut().for_each(|p| *p += d),
             Shape::Marker { c, .. } => *c += d,
             Shape::Text { pos, .. } => *pos += d,
         }
@@ -174,18 +173,36 @@ pub fn marker_radius(font_px: f32) -> f32 {
     font_px * 0.75
 }
 
-/// Наконечник стрелки: (острие, левое крыло, правое крыло, точка у основания).
-pub fn arrow_head(a: Pos2, b: Pos2, width: f32) -> Option<[Pos2; 4]> {
+/// Контур стрелки одной фигурой: древко сужается к хвосту, узкий наконечник
+/// с выемкой у основания и острым кончиком. Точки по контуру, `b` — острие.
+pub fn arrow_outline(a: Pos2, b: Pos2, width: f32) -> Option<Vec<Pos2>> {
     let d = b - a;
     let len = d.length();
     if len < 1.0 {
         return None;
     }
     let dir = d / len;
-    let head = (width * 4.0 + 8.0).min(len * 0.6);
-    let n = Vec2::new(-dir.y, dir.x) * head * 0.5;
-    let base = b - dir * head;
-    Some([b, base + n, base - n, b - dir * head * 0.8])
+    let n = Vec2::new(-dir.y, dir.x);
+    let head = (width * 3.6 + 10.0).min(len * 0.55);
+    let half = head * 0.4; // полуширина наконечника
+    let base = b - dir * head; // концы «крыльев»
+    let notch = b - dir * head * 0.72; // выемка, где древко входит в наконечник
+    let w1 = (width * 0.5).min(half * 0.6); // у наконечника
+    let w0 = arrow_tail_radius(width).min(w1); // у хвоста
+    Some(vec![
+        a + n * w0,
+        notch + n * w1,
+        base + n * half,
+        b,
+        base - n * half,
+        notch - n * w1,
+        a - n * w0,
+    ])
+}
+
+/// Радиус скругления хвоста стрелки (как полуширина древка у хвоста).
+pub fn arrow_tail_radius(width: f32) -> f32 {
+    (width * 0.2).max(0.6).min(width * 0.5)
 }
 
 fn paint(c: Color32) -> Paint<'static> {
@@ -226,23 +243,18 @@ pub fn draw(pm: &mut Pixmap, a: &Annotation, font: Option<&FontArc>) {
             }
         }
         Shape::Arrow { a: s, b: e } => {
-            let Some([tip, l, r, back]) = arrow_head(*s, *e, a.width) else { return };
+            let Some(pts) = arrow_outline(*s, *e, a.width) else { return };
             let mut pb = PathBuilder::new();
-            pb.move_to(s.x, s.y);
-            pb.line_to(back.x, back.y);
-            if let Some(path) = pb.finish() {
-                pm.stroke_path(&path, &p, &stroke(a.width), id, None);
+            pb.move_to(pts[0].x, pts[0].y);
+            for q in &pts[1..] {
+                pb.line_to(q.x, q.y);
             }
-            let mut pb = PathBuilder::new();
-            pb.move_to(tip.x, tip.y);
-            pb.line_to(l.x, l.y);
-            pb.line_to(r.x, r.y);
             pb.close();
             if let Some(path) = pb.finish() {
                 pm.fill_path(&path, &p, FillRule::Winding, id, None);
-                let mut st = stroke(a.width * 0.5);
-                st.line_join = LineJoin::Round;
-                pm.stroke_path(&path, &p, &st, id, None);
+            }
+            if let Some(path) = PathBuilder::from_circle(s.x, s.y, arrow_tail_radius(a.width)) {
+                pm.fill_path(&path, &p, FillRule::Winding, id, None);
             }
         }
         Shape::Rect { a: s, b: e, fill } | Shape::Ellipse { a: s, b: e, fill } => {
@@ -261,30 +273,10 @@ pub fn draw(pm: &mut Pixmap, a: &Annotation, font: Option<&FontArc>) {
                 }
             }
         }
-        Shape::Brush { pts } => {
-            if pts.len() == 1 {
-                if let Some(path) = PathBuilder::from_circle(pts[0].x, pts[0].y, a.width / 2.0) {
-                    pm.fill_path(&path, &p, FillRule::Winding, id, None);
-                }
-                return;
-            }
-            let mut pb = PathBuilder::new();
-            pb.move_to(pts[0].x, pts[0].y);
-            // Сглаживание: квадратичные кривые через середины отрезков.
-            for w in pts.windows(2).skip(1) {
-                let mid = pos2((w[0].x + w[1].x) / 2.0, (w[0].y + w[1].y) / 2.0);
-                pb.quad_to(w[0].x, w[0].y, mid.x, mid.y);
-            }
-            let last = pts[pts.len() - 1];
-            pb.line_to(last.x, last.y);
-            if let Some(path) = pb.finish() {
-                pm.stroke_path(&path, &p, &stroke(a.width), id, None);
-            }
-        }
-        Shape::Highlight { a: s, b: e } => {
-            if let Some(r) = sk_rect(norm(*s, *e)) {
-                pm.fill_rect(r, &paint(highlight_color(a.color)), id, None);
-            }
+        Shape::Brush { pts } => stroke_smooth(pm, pts, &p, a.width),
+        Shape::Highlight { pts } => {
+            // Одним контуром: самопересечения штриха не темнеют.
+            stroke_smooth(pm, pts, &paint(highlight_color(a.color)), a.width);
         }
         Shape::Marker { c, n } => {
             let rad = marker_radius(a.font_px);
@@ -296,7 +288,7 @@ pub fn draw(pm: &mut Pixmap, a: &Annotation, font: Option<&FontArc>) {
                 let px = a.font_px * 0.9;
                 let sz = measure_text(f, &t, px);
                 let fg = contrast(a.color);
-                draw_text(pm, f, pos2(c.x - sz.x / 2.0, c.y - sz.y / 2.0), &t, px, fg);
+                draw_text_bold(pm, f, pos2(c.x - sz.x / 2.0, c.y - sz.y / 2.0), &t, px, fg, px * MARKER_BOLD);
             }
         }
         Shape::Text { pos, text } => {
@@ -319,8 +311,34 @@ pub fn draw(pm: &mut Pixmap, a: &Annotation, font: Option<&FontArc>) {
     }
 }
 
+/// Сглаженная линия через точки (квадратичные кривые через середины отрезков);
+/// одна точка — круг.
+fn stroke_smooth(pm: &mut Pixmap, pts: &[Pos2], p: &Paint, width: f32) {
+    let id = Transform::identity();
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() == 1 {
+        if let Some(path) = PathBuilder::from_circle(pts[0].x, pts[0].y, width / 2.0) {
+            pm.fill_path(&path, p, FillRule::Winding, id, None);
+        }
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(pts[0].x, pts[0].y);
+    for w in pts.windows(2).skip(1) {
+        let mid = pos2((w[0].x + w[1].x) / 2.0, (w[0].y + w[1].y) / 2.0);
+        pb.quad_to(w[0].x, w[0].y, mid.x, mid.y);
+    }
+    let last = pts[pts.len() - 1];
+    pb.line_to(last.x, last.y);
+    if let Some(path) = pb.finish() {
+        pm.stroke_path(&path, p, &stroke(width), id, None);
+    }
+}
+
 pub fn highlight_color(c: Color32) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 110)
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 140)
 }
 
 pub fn contrast(c: Color32) -> Color32 {
@@ -358,13 +376,36 @@ pub fn measure_text(font: &FontArc, text: &str, px: f32) -> Vec2 {
     Vec2::new(w, s.height() + (lines - 1) as f32 * line_height(font, px))
 }
 
+/// Насколько утолщать цифры номерка (доля кегля).
+pub const MARKER_BOLD: f32 = 0.045;
+
 /// Текст, левый верхний угол в `pos`.
 pub fn draw_text(pm: &mut Pixmap, font: &FontArc, pos: Pos2, text: &str, px: f32, color: Color32) {
+    draw_text_bold(pm, font, pos, text, px, color, 0.0);
+}
+
+/// Текст с искусственным утолщением на `bold` пикселей: покрытие глифа берётся
+/// как максимум по смещениям в круге радиуса `bold`, поэтому края не темнеют.
+pub fn draw_text_bold(pm: &mut Pixmap, font: &FontArc, pos: Pos2, text: &str, px: f32, color: Color32, bold: f32) {
+    let offsets: Vec<(f32, f32)> = if bold <= 0.0 {
+        vec![(0.0, 0.0)]
+    } else {
+        let mut v = vec![(0.0, 0.0)];
+        for ring in [0.5f32, 1.0] {
+            let k = 16;
+            for i in 0..k {
+                let t = i as f32 / k as f32 * std::f32::consts::TAU;
+                v.push((t.cos() * bold * ring, t.sin() * bold * ring));
+            }
+        }
+        v
+    };
     let scale = PxScale::from(px);
     let s = font.as_scaled(scale);
     let lh = line_height(font, px);
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
+    let pad = bold.ceil() as i32 + 1;
     for (i, line) in text.split('\n').enumerate() {
         let baseline = pos.y + s.ascent() + i as f32 * lh;
         let mut x = pos.x;
@@ -374,24 +415,48 @@ pub fn draw_text(pm: &mut Pixmap, font: &FontArc, pos: Pos2, text: &str, px: f32
             if let Some(p) = prev {
                 x += s.kern(p, id);
             }
-            let g = id.with_scale_and_position(scale, ab_glyph::point(x, baseline));
+            let gx0 = x;
             x += s.h_advance(id);
             prev = Some(id);
-            let Some(og) = font.outline_glyph(g) else { continue };
-            let bb = og.px_bounds();
-            og.draw(|gx, gy, cov| {
-                let (px_, py_) = (bb.min.x as i32 + gx as i32, bb.min.y as i32 + gy as i32);
-                if px_ < 0 || py_ < 0 || px_ >= pw || py_ >= ph {
-                    return;
+            // Покрытие глифа (с утолщением) в локальном буфере.
+            let Some(og0) = font.outline_glyph(id.with_scale_and_position(scale, ab_glyph::point(gx0, baseline))) else { continue };
+            let bb0 = og0.px_bounds();
+            let (ox, oy) = (bb0.min.x.floor() as i32 - pad, bb0.min.y.floor() as i32 - pad);
+            let bw = (bb0.max.x.ceil() as i32 - ox + pad + 1).max(1) as usize;
+            let bh = (bb0.max.y.ceil() as i32 - oy + pad + 1).max(1) as usize;
+            let mut cov_buf = vec![0f32; bw * bh];
+            for &(dx, dy) in &offsets {
+                let g = id.with_scale_and_position(scale, ab_glyph::point(gx0 + dx, baseline + dy));
+                let Some(og) = font.outline_glyph(g) else { continue };
+                let bb = og.px_bounds();
+                og.draw(|gx, gy, cov| {
+                    let lx = bb.min.x as i32 + gx as i32 - ox;
+                    let ly = bb.min.y as i32 + gy as i32 - oy;
+                    if lx >= 0 && ly >= 0 && (lx as usize) < bw && (ly as usize) < bh {
+                        let c = &mut cov_buf[ly as usize * bw + lx as usize];
+                        *c = c.max(cov);
+                    }
+                });
+            }
+            for ly in 0..bh {
+                for lx in 0..bw {
+                    let cov = cov_buf[ly * bw + lx];
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let (px_, py_) = (ox + lx as i32, oy + ly as i32);
+                    if px_ < 0 || py_ < 0 || px_ >= pw || py_ >= ph {
+                        continue;
+                    }
+                    let i = ((py_ * pw + px_) * 4) as usize;
+                    let sa = cov.clamp(0.0, 1.0) * color.a() as f32 / 255.0;
+                    let src = [color.r() as f32 * sa, color.g() as f32 * sa, color.b() as f32 * sa, 255.0 * sa];
+                    for k in 0..4 {
+                        let d = data[i + k] as f32;
+                        data[i + k] = (src[k] + d * (1.0 - sa)).round().clamp(0.0, 255.0) as u8;
+                    }
                 }
-                let i = ((py_ * pw + px_) * 4) as usize;
-                let sa = cov.clamp(0.0, 1.0) * color.a() as f32 / 255.0;
-                let src = [color.r() as f32 * sa, color.g() as f32 * sa, color.b() as f32 * sa, 255.0 * sa];
-                for k in 0..4 {
-                    let d = data[i + k] as f32;
-                    data[i + k] = (src[k] + d * (1.0 - sa)).round().clamp(0.0, 255.0) as u8;
-                }
-            });
+            }
         }
     }
 }

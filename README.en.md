@@ -39,7 +39,7 @@ and ships as a single file with no browser engine and no background services.
 
 ### Annotations
 - Brush, line, arrow, rectangle, ellipse, text, numbered markers 1, 2, 3…
-- Highlighter for text, blur and pixelate to hide sensitive data.
+- Highlighter: a thick translucent freehand stroke (yellow by default, Shift for a straight line). Blur and pixelate hide sensitive data.
 - 8 colors plus any custom one, three sizes, filled shapes. Shift snaps lines to 15° and makes shapes regular.
 - Any annotation can be selected, moved or deleted. Unlimited undo and redo.
 
@@ -89,7 +89,7 @@ The app is not notarized by Apple yet, so open it the first time with right-clic
 | Area (crop) | C | | Copy and close | Enter |
 | Brush | B | | Save | Ctrl+S |
 | Line | I | | Save as | Ctrl+Shift+S |
-| Arrow | Z | | Undo / redo | Ctrl+Z / Ctrl+Y |
+| Arrow | A | | Undo / redo | Ctrl+Z / Ctrl+Y |
 | Rectangle | R | | Delete annotation | Del |
 | Ellipse | E | | Size S / M / L | 1 / 2 / 3, mouse wheel |
 | Text | T | | Fill | F |

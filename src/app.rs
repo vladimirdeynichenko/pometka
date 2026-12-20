@@ -86,6 +86,8 @@ pub struct App {
 
     pub tool: Tool,
     pub color: Color32,
+    /// Цвет, отложенный при переключении на маркер и обратно.
+    other_color: Color32,
     pub size: Size,
     pub fill: bool,
 
@@ -154,6 +156,7 @@ impl App {
             hidden: None,
             tool: if opts.overlay.is_some() { Tool::Crop } else { Tool::Arrow },
             color: PALETTE[0],
+            other_color: Color32::from_rgb(0xff, 0xd7, 0x00),
             size: Size::Medium,
             fill: false,
             draft: None,
@@ -215,6 +218,11 @@ impl App {
         (14.0 + 10.0 * self.size.mul()) * self.res
     }
 
+    /// Толщина маркера: заметно толще кисти, примерно в строку текста.
+    fn highlight_width(&self) -> f32 {
+        (14.0 + 8.0 * self.size.mul()) * self.res
+    }
+
     fn annotation(&self, shape: Shape) -> Annotation {
         Annotation { shape, color: self.color, width: self.width(), font_px: self.font_px() }
     }
@@ -247,6 +255,10 @@ impl App {
     pub fn set_tool(&mut self, t: Tool) {
         self.commit_text();
         self.selected = None;
+        // У маркера свой цвет (по умолчанию жёлтый), у остальных — общий.
+        if (t == Tool::Highlight) != (self.tool == Tool::Highlight) {
+            std::mem::swap(&mut self.color, &mut self.other_color);
+        }
         self.tool = t;
     }
 
@@ -306,7 +318,11 @@ impl App {
             Tool::Arrow => self.draft = Some(self.annotation(Shape::Arrow { a: p, b: p })),
             Tool::Rect => self.draft = Some(self.annotation(Shape::Rect { a: p, b: p, fill: self.fill })),
             Tool::Ellipse => self.draft = Some(self.annotation(Shape::Ellipse { a: p, b: p, fill: self.fill })),
-            Tool::Highlight => self.draft = Some(self.annotation(Shape::Highlight { a: p, b: p })),
+            Tool::Highlight => {
+                let mut a = self.annotation(Shape::Highlight { pts: vec![p] });
+                a.width = self.highlight_width();
+                self.draft = Some(a);
+            }
             Tool::Blur => self.draft = Some(self.annotation(Shape::Blur { a: p, b: p })),
             Tool::Pixelate => self.draft = Some(self.annotation(Shape::Pixelate { a: p, b: p })),
             Tool::Marker => {
@@ -366,7 +382,16 @@ impl App {
                     }
                 }
                 Shape::Line { a, b } | Shape::Arrow { a, b } => *b = if shift { snap_angle(*a, p) } else { p },
-                Shape::Rect { a, b, .. } | Shape::Ellipse { a, b, .. } | Shape::Highlight { a, b } => {
+                Shape::Highlight { pts } => {
+                    if shift {
+                        // Shift — прямая линия (вдоль строки текста).
+                        let a = pts[0];
+                        *pts = vec![a, snap_angle(a, p)];
+                    } else if pts.last().map_or(true, |l| l.distance(p) >= min_step) {
+                        pts.push(p);
+                    }
+                }
+                Shape::Rect { a, b, .. } | Shape::Ellipse { a, b, .. } => {
                     *b = if shift { square(*a, p) } else { p }
                 }
                 Shape::Blur { b, .. } | Shape::Pixelate { b, .. } => *b = p,
@@ -412,7 +437,7 @@ impl App {
         if let Some(d) = self.draft.take() {
             let r = d.bounds(None);
             let tiny = match &d.shape {
-                Shape::Brush { .. } => false,
+                Shape::Brush { .. } | Shape::Highlight { .. } => false,
                 Shape::Line { a, b } | Shape::Arrow { a, b } => a.distance(*b) < 2.0,
                 _ => r.width() - d.width < 2.0 || r.height() - d.width < 2.0,
             };
@@ -1267,9 +1292,14 @@ fn preview(painter: &egui::Painter, a: &Annotation, to: impl Fn(Pos2) -> Pos2, s
             painter.line_segment([to(*p), to(*b)], st);
         }
         Shape::Arrow { a: p, b } => {
-            if let Some([tip, l, r, back]) = model::arrow_head(*p, *b, a.width) {
-                painter.line_segment([to(*p), to(back)], st);
-                painter.add(EShape::convex_polygon(vec![to(tip), to(l), to(r)], a.color, Stroke::NONE));
+            if let Some(o) = model::arrow_outline(*p, *b, a.width) {
+                // Контур невыпуклый (выемка у наконечника): древко и наконечник по отдельности.
+                let o: Vec<Pos2> = o.into_iter().map(&to).collect();
+                painter.add(EShape::convex_polygon(vec![o[0], o[1], o[5], o[6]], a.color, Stroke::NONE));
+                painter.add(EShape::convex_polygon(vec![o[1], o[2], o[3]], a.color, Stroke::NONE));
+                painter.add(EShape::convex_polygon(vec![o[3], o[4], o[5]], a.color, Stroke::NONE));
+                painter.add(EShape::convex_polygon(vec![o[1], o[3], o[5]], a.color, Stroke::NONE));
+                painter.circle_filled(to(*p), model::arrow_tail_radius(a.width) * s, a.color);
             }
         }
         Shape::Rect { a: p, b, fill } => {
@@ -1296,8 +1326,14 @@ fn preview(painter: &egui::Painter, a: &Annotation, to: impl Fn(Pos2) -> Pos2, s
                 painter.add(EShape::line(v, st));
             }
         }
-        Shape::Highlight { a: p, b } => {
-            painter.rect_filled(Rect::from_two_pos(to(*p), to(*b)), 0.0, model::highlight_color(a.color));
+        Shape::Highlight { pts } => {
+            let v: Vec<Pos2> = pts.iter().map(|p| to(*p)).collect();
+            let c = model::highlight_color(a.color);
+            if v.len() == 1 {
+                painter.circle_filled(v[0], a.width * s / 2.0, c);
+            } else {
+                painter.add(EShape::line(v, Stroke::new(a.width * s, c)));
+            }
         }
         Shape::Blur { a: p, b } | Shape::Pixelate { a: p, b } => {
             let r = Rect::from_two_pos(to(*p), to(*b));
@@ -1307,7 +1343,12 @@ fn preview(painter: &egui::Painter, a: &Annotation, to: impl Fn(Pos2) -> Pos2, s
         Shape::Marker { c, n } => {
             let rad = model::marker_radius(a.font_px) * s;
             painter.circle_filled(to(*c), rad, a.color);
-            painter.text(to(*c), Align2::CENTER_CENTER, n.to_string(), FontId::new(a.font_px * 0.9 * s, FontFamily::Name(FONT_FAMILY.into())), model::contrast(a.color));
+            let font = FontId::new(a.font_px * 0.9 * s, FontFamily::Name(FONT_FAMILY.into()));
+            let bold = a.font_px * 0.9 * s * model::MARKER_BOLD;
+            for k in 0..9 {
+                let off = if k == 0 { Vec2::ZERO } else { Vec2::angled(k as f32 * std::f32::consts::TAU / 8.0) * bold };
+                painter.text(to(*c) + off, Align2::CENTER_CENTER, n.to_string(), font.clone(), model::contrast(a.color));
+            }
         }
         Shape::Text { pos, text } => {
             painter.text(to(*pos), Align2::LEFT_TOP, text, FontId::new(a.font_px * s, FontFamily::Name(FONT_FAMILY.into())), a.color);
