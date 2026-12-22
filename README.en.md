@@ -30,8 +30,6 @@ and ships as a single file with no browser engine and no background services.
 
 ## New in 0.5.0
 
-> This version is about to be released. Until then you can [build it from source](#building-from-source).
-
 ### Magnifier and color picker
 While you select an area or drag its edge, a magnifier follows the cursor. It shows an enlarged piece of the screen,
 the coordinates and the pixel color, so you can hit the exact edge of a button or a picture.
