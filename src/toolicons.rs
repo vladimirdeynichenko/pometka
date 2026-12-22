@@ -120,6 +120,10 @@ pub enum Action {
     Save,
     SaveAs,
     Open,
+    Settings,
+    Apply,
+    Cancel,
+    Pipette,
 }
 
 /// Кнопка-иконка 28×28 для действия. Возвращает true при клике.
@@ -187,6 +191,27 @@ pub fn paint_action(p: &egui::Painter, r: Rect, action: Action, c: Color32) {
             ));
             p.rect_stroke(Rect::from_min_max(at(r, 0.22, 0.0), at(r, 0.7, 0.3)), 0.0f32, st);
             p.rect_filled(Rect::from_min_max(at(r, 0.2, 0.55), at(r, 0.8, 1.0)), 1.0f32, c);
+        }
+        Action::Settings => {
+            // три ползунка
+            for (y, x) in [(0.12, 0.7), (0.5, 0.3), (0.88, 0.6)] {
+                p.line_segment([at(r, 0.0, y), at(r, 1.0, y)], st);
+                p.circle_filled(at(r, x, y), 2.8, c);
+            }
+        }
+        Action::Apply => {
+            p.add(Shape::line(vec![at(r, 0.05, 0.55), at(r, 0.38, 0.88), at(r, 0.97, 0.15)], Stroke::new(2.2f32, c)));
+        }
+        Action::Cancel => {
+            p.line_segment([at(r, 0.12, 0.12), at(r, 0.88, 0.88)], Stroke::new(2.0f32, c));
+            p.line_segment([at(r, 0.88, 0.12), at(r, 0.12, 0.88)], Stroke::new(2.0f32, c));
+        }
+        Action::Pipette => {
+            // наискосок: груша сверху справа, воротник, трубка с кончиком
+            p.line_segment([at(r, 0.7, 0.3), at(r, 0.86, 0.14)], Stroke::new(r.width() * 0.3, c));
+            p.circle_filled(at(r, 0.86, 0.14), r.width() * 0.15, c);
+            p.line_segment([at(r, 0.45, 0.25), at(r, 0.75, 0.55)], Stroke::new(1.8f32, c));
+            p.add(Shape::closed_line(vec![at(r, 0.5, 0.36), at(r, 0.64, 0.5), at(r, 0.2, 0.94), at(r, 0.04, 0.96), at(r, 0.06, 0.8)], Stroke::new(1.2f32, c)));
         }
         Action::Open => {
             // папка

@@ -43,6 +43,11 @@ impl Tool {
         Tool::Pixelate,
     ];
 
+    /// Рисует пометки (в отличие от выбора и обрезки).
+    pub fn draws(self) -> bool {
+        !matches!(self, Tool::Select | Tool::Crop)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Выбор",
@@ -87,6 +92,8 @@ pub enum Size {
 }
 
 impl Size {
+    pub const ALL: [Size; 3] = [Size::Small, Size::Medium, Size::Large];
+
     pub fn mul(self) -> f32 {
         match self {
             Size::Small => 1.0,
@@ -115,6 +122,8 @@ pub enum Shape {
 pub struct Annotation {
     pub shape: Shape,
     pub color: Color32,
+    /// Выбранная толщина; `width` и `font_px` посчитаны из неё.
+    pub size: Size,
     /// Толщина линии в пикселях картинки.
     pub width: f32,
     /// Кегль текста/номера в пикселях картинки.
@@ -374,6 +383,24 @@ pub fn measure_text(font: &FontArc, text: &str, px: f32) -> Vec2 {
         w = w.max(x);
     }
     Vec2::new(w, s.height() + (lines - 1) as f32 * line_height(font, px))
+}
+
+/// Место в тексте (байтовый индекс) под точкой `p`, отсчитанной от левого верхнего угла.
+pub fn caret_at(font: &FontArc, text: &str, px: f32, p: Vec2) -> usize {
+    let row = (p.y / line_height(font, px)).floor().max(0.0) as usize;
+    let mut start = 0;
+    let mut lines = text.split('\n').peekable();
+    for i in 0.. {
+        let Some(line) = lines.next() else { break };
+        if i == row || lines.peek().is_none() {
+            let x = |k: usize| measure_text(font, &line[..k], px).x;
+            let ends = line.char_indices().map(|(k, _)| k).chain([line.len()]);
+            let best = ends.min_by(|a, b| (x(*a) - p.x).abs().total_cmp(&(x(*b) - p.x).abs())).unwrap_or(0);
+            return start + best;
+        }
+        start += line.len() + 1;
+    }
+    text.len()
 }
 
 /// Насколько утолщать цифры номерка (доля кегля).

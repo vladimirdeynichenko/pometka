@@ -28,23 +28,76 @@ and ships as a single file with no browser engine and no background services.
   <img src="docs/screenshots/detail.webp" alt="Pometka: a selected area with annotations and toolbars" width="100%">
 </p>
 
+## New in 0.5.0
+
+> This version is about to be released. Until then you can [build it from source](#building-from-source).
+
+### Magnifier and color picker
+While you select an area or drag its edge, a magnifier follows the cursor. It shows an enlarged piece of the screen,
+the coordinates and the pixel color, so you can hit the exact edge of a button or a picture.
+Press **K** to pick a color: its code (for example `#EC4899`) goes to the clipboard, and the color is selected for annotations.
+
+<p align="center">
+  <img src="docs/screenshots/magnifier.webp" alt="Magnifier at the cursor while selecting an area: zoom, pixel color and coordinates" width="100%">
+</p>
+
+### Edit existing annotations
+No need to delete an annotation and draw it again. Press **P** and click it:
+- **color, size and fill** change from the toolbar or with 1, 2, 3 and F;
+- **lines and arrows** are dragged by their ends; **rectangles, ellipses, blur and pixelate** by their corners.
+  Hold Shift for a straight angle or a regular shape;
+- **text** opens with a double click. Arrow keys, Home, End, Delete and mouse clicks work inside it.
+
+Ctrl+Z undoes any edit.
+
+<p align="center">
+  <img src="docs/screenshots/edit.webp" alt="A selected arrow: handles at its ends, color and size change from the toolbar" width="100%">
+</p>
+
+### Repeat the last area
+Handy when you capture the same place several times: a chart, an application window, a video frame.
+**Shift+Print Screen** (**⌘⇧1** on a Mac) opens a capture with the last area already selected; just press Enter.
+During a normal capture press **L**, or run `pometka --last` from a terminal.
+The area is remembered when you copy or save a capture.
+
+### Move the selection by selecting elsewhere
+Start selecting in another place and the area moves there. Annotations stay, Ctrl+Z brings the previous area back,
+and an accidental click nearby changes nothing.
+
+### Settings and memory
+Open the settings window from the Pometka icon menu (Windows and macOS), the editor toolbar or with `pometka --settings`.
+There you can set:
+- **folder and file name** for Ctrl+S. The name can include the date and time, with a live preview;
+- **hotkeys** for a capture and for the last area. On Wayland they are assigned in the system settings;
+- **last tool**: whether it turns on right after an area is selected.
+
+Pometka remembers the color, highlighter color, size and fill by itself, and the last tool in the editor.
+
+<p align="center">
+  <img src="docs/screenshots/settings.webp" alt="Settings window: folder, file name and hotkeys (interface in Russian)" width="70%">
+</p>
+
 ## Features
 
 ### Capture
 - **Print Screen** opens a capture instantly: a background process takes the key before the Windows 11 Snipping Tool does.
 - **All monitors at once**, including mixed scaling. A selection can span several screens.
 - **Select an area with the mouse.** A click selects the monitor under the cursor, Ctrl+A selects all screens.
-  The selection has handles; arrow keys move it by 1 pixel, Shift+arrows resize it.
+  A magnifier at the cursor shows exact edges, coordinates and the pixel color.
+- **Repeat the last area** with Shift+Print Screen (⌘⇧1 on a Mac) or the L key while selecting.
+- **Fine-tuning.** The selection has handles; arrow keys move it by 1 pixel, Shift+arrows resize it.
 - **Toolbars next to the selection**: tools on the side, colors and actions below.
 
 ### Annotations
 - Brush, line, arrow, rectangle, ellipse, text, numbered markers 1, 2, 3…
 - Highlighter: a thick translucent freehand stroke (yellow by default, Shift for a straight line). Blur and pixelate hide sensitive data.
 - 8 colors plus any custom one, three sizes, filled shapes. Shift snaps lines to 15° and makes shapes regular.
-- Any annotation can be selected, moved or deleted. Unlimited undo and redo.
+- Any annotation can be selected (P), moved, deleted, recolored, resized, or reshaped by its ends or corners.
+  Double-click a text to edit it. Unlimited undo and redo.
+- The color picker (K) copies the color code under the cursor and selects it for annotations.
 
 ### Output
-- **Enter** copies to the clipboard and closes. **Ctrl+S** saves to Pictures/Screenshots.
+- **Enter** copies to the clipboard and closes. **Ctrl+S** saves to Pictures/Screenshots or a folder of your choice.
 - **Ctrl+Shift+S** saves as PNG, JPEG or WebP.
 - Open any image (`pometka -f file.png`) or paste one from the clipboard to annotate it.
 
@@ -67,7 +120,9 @@ Pometka is installed into `~/.local` for the current user; to remove it, run `./
 - **Wayland** does not let applications read the screen directly: Pometka gets the screen image from the
   system portal without extra dialogs and lets you select the area in its own window, as on X11. Selection
   works within the display the window opens on. If the portal refuses, the system area picker opens instead.
-  Bind the Print Screen key to the `pometka` command in your keyboard settings.
+  Bind the Print Screen key to the `pometka` command in your keyboard settings. On GNOME, first free the key
+  from the built-in screenshot tool, or it will open before Pometka:
+  `gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"`.
 
 Pometka needs the OpenGL and xkbcommon libraries, which any distribution with a desktop environment already has.
 
@@ -98,6 +153,7 @@ The app is not notarized by Apple yet, so open it the first time with right-clic
 | Highlighter | G | | Exit | Esc |
 | Blur | U | | Open file | Ctrl+O |
 | Pixelate | X | | Paste image | Ctrl+V |
+| Color picker | K | | Last area | L |
 
 The interface is in Russian for now.
 
@@ -107,6 +163,8 @@ The interface is in Russian for now.
 pometka                     capture the screen and select an area
 pometka -f image.png        open a file in the editor (-f - reads stdin)
 pometka -o PATTERN          file name for Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
+pometka --last              capture with the last area already selected
+pometka --settings          settings window
 pometka --delay 3           capture after 3 seconds
 pometka --tray              background mode: Print Screen, ⌘⇧2 on a Mac
 pometka --quit-tray         stop background mode

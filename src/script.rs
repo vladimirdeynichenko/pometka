@@ -9,6 +9,8 @@
 //! `POMETKA_SCRIPT="кадр.png|шаги"`; шаги через «;», координаты — в пикселях картинки:
 //! `tool=Arrow`, `color=#ff0000`, `size=l`, `fill=1`, `drag=x,y,x,y[,x,y…]`, `click=x,y`,
 //! `type=текст` (`\n` — перевод строки), `undo`, `redo`, `copy`, `checkclip`, `save=путь`,
+//! `dblclick=x,y`, `press=…`/`release`, `hover=x,y` (лупа), `pick` (пипетка), `last` (прошлая область),
+//! `togglefill`, `key=Home` (клавиша в наборе текста),
 //! `zoom=1` (1:1 в физ. пикселях) / `zoom=fit`, `wait=сек`, `shot` (кадр своего окна).
 
 use std::collections::VecDeque;
@@ -94,17 +96,49 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         }
         "color" => {
             if let Ok(c) = Color32::from_hex(&v) {
-                app.color = c;
+                app.set_color(c, false);
             }
         }
         "size" => {
-            app.size = match v.as_str() {
+            app.set_size(match v.as_str() {
                 "s" => Size::Small,
                 "l" => Size::Large,
                 _ => Size::Medium,
-            }
+            })
         }
         "fill" => app.fill = v == "1",
+        "togglefill" => app.toggle_fill(),
+        "last" => app.use_last_area(),
+        "pick" => app.pick_color(),
+        "hover" | "press" | "dblclick" => {
+            let n = nums(&v);
+            if n.len() >= 2 {
+                let p = pos2(n[0], n[1]);
+                match k.as_str() {
+                    "hover" => app.fake_hover = Some(p),
+                    // нажать и вести, не отпуская: press=x,y,x,y
+                    "press" => {
+                        app.pointer_down(p);
+                        for q in n[2..].chunks_exact(2) {
+                            app.pointer_move(pos2(q[0], q[1]), false);
+                        }
+                    }
+                    _ => {
+                        for _ in 0..2 {
+                            app.pointer_down(p);
+                            app.pointer_up();
+                        }
+                        app.double_click(p);
+                    }
+                }
+            }
+        }
+        "release" => app.pointer_up(),
+        "key" => {
+            if let Some(key) = egui::Key::from_name(&v) {
+                app.text_key(key);
+            }
+        }
         "drag" => {
             let n = nums(&v);
             if n.len() >= 4 {

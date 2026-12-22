@@ -1,0 +1,479 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Настройки (папка, имя файла, горячие клавиши), запомненный стиль пометок,
+//! последняя область и окно «Настройки» (`pometka --settings`).
+//!
+//! Хранятся тремя текстовыми файлами «ключ=значение», чтобы окно настроек,
+//! редактор и снимок не затирали данные друг друга:
+//! `settings.ini` — выбор пользователя, `state.ini` — цвет, толщина и инструмент,
+//! `area.ini` — последняя область. `POMETKA_CONFIG_DIR` подменяет папку (для проверок).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::model::{Size, Tool};
+use crate::toolicons::{action_button, Action};
+
+pub const DEFAULT_NAME: &str = "pometka-%Y-%m-%d_%H-%M-%S.png";
+
+pub fn config_dir() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(d) = env("POMETKA_CONFIG_DIR") {
+        return Some(d);
+    }
+    if cfg!(windows) {
+        env("APPDATA").map(|d| d.join("Pometka"))
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|d| d.join("Library/Application Support/Pometka"))
+    } else {
+        env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|d| d.join(".config"))).map(|d| d.join("pometka"))
+    }
+}
+
+fn read(file: &str) -> HashMap<String, String> {
+    let text = config_dir().and_then(|d| std::fs::read_to_string(d.join(file)).ok()).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()
+}
+
+fn write(file: &str, items: &[(&str, String)]) -> Result<(), String> {
+    let dir = config_dir().ok_or("не найдена папка настроек")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let text: String = items.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    // Через временный файл: другой процесс не прочитает наполовину записанное.
+    let tmp = dir.join(format!("{file}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, dir.join(file))).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+// ---------- Горячие клавиши ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hotkey {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// ⌘ на Mac, Super на Linux. На Windows не предлагается: система открыла бы «Пуск».
+    pub meta: bool,
+    /// Пусто — клавиша не назначена.
+    pub key: String,
+}
+
+impl Hotkey {
+    fn new(meta: bool, shift: bool, key: &str) -> Self {
+        Hotkey { meta, shift, key: key.into(), ..Default::default() }
+    }
+
+    pub fn is_set(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut h = Hotkey::default();
+        if s.is_empty() || s == "none" {
+            return Some(h);
+        }
+        for part in s.split('+') {
+            match part {
+                "Ctrl" => h.ctrl = true,
+                "Shift" => h.shift = true,
+                "Alt" => h.alt = true,
+                "Meta" => h.meta = true,
+                k if key_names().iter().any(|n| n == k) => h.key = k.into(),
+                _ => return None,
+            }
+        }
+        h.is_set().then_some(h)
+    }
+
+    /// Запись для файла настроек: `Ctrl+Shift+S`.
+    pub fn store(&self) -> String {
+        if !self.is_set() {
+            return "none".into();
+        }
+        let mut v = Vec::new();
+        for (on, n) in [(self.ctrl, "Ctrl"), (self.shift, "Shift"), (self.alt, "Alt"), (self.meta, "Meta")] {
+            if on {
+                v.push(n);
+            }
+        }
+        v.push(&self.key);
+        v.join("+")
+    }
+
+    /// Подпись для меню и окна настроек.
+    pub fn label(&self) -> String {
+        if !self.is_set() {
+            return "не назначена".into();
+        }
+        let mac = cfg!(target_os = "macos");
+        let mut s = String::new();
+        for (on, m, o) in [(self.ctrl, "⌃", "Ctrl+"), (self.alt, "⌥", "Alt+"), (self.meta, "⌘", "Super+"), (self.shift, "⇧", "Shift+")] {
+            if on {
+                s.push_str(if mac { m } else { o });
+            }
+        }
+        s + key_label(&self.key)
+    }
+
+    /// Буква или цифра без Ctrl, Alt или ⌘ перехватывалась бы при обычном наборе текста.
+    fn problem(&self) -> Option<&'static str> {
+        (self.key.len() == 1 && !self.ctrl && !self.alt && !self.meta).then_some("К букве или цифре добавьте Ctrl или Alt")
+    }
+}
+
+fn key_label(k: &str) -> &str {
+    if k == "PrintScreen" { "Print Screen" } else { k }
+}
+
+fn key_names() -> Vec<String> {
+    let mut v = vec!["PrintScreen".to_string(), "Insert".to_string()];
+    v.extend((1..=12).map(|n| format!("F{n}")));
+    v.extend(('0'..='9').chain('A'..='Z').map(String::from));
+    v
+}
+
+// ---------- Настройки ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// Пусто — «Изображения/Screenshots».
+    pub folder: String,
+    pub name: String,
+    pub hotkey: Hotkey,
+    pub repeat: Hotkey,
+    /// После выбора области сразу включать последний инструмент рисования.
+    pub last_tool: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let mac = cfg!(target_os = "macos");
+        Settings {
+            folder: String::new(),
+            name: DEFAULT_NAME.into(),
+            hotkey: if mac { Hotkey::new(true, true, "2") } else { Hotkey::new(false, false, "PrintScreen") },
+            repeat: if mac { Hotkey::new(true, true, "1") } else { Hotkey::new(false, true, "PrintScreen") },
+            last_tool: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let m = read("settings.ini");
+        let d = Settings::default();
+        let key = |k: &str, def: Hotkey| m.get(k).and_then(|v| Hotkey::parse(v)).unwrap_or(def);
+        Settings {
+            folder: m.get("folder").cloned().unwrap_or_default(),
+            name: m.get("name").filter(|n| file_name(n).is_some()).cloned().unwrap_or(d.name),
+            hotkey: key("hotkey", d.hotkey),
+            repeat: key("repeat", d.repeat),
+            last_tool: m.get("last_tool").is_some_and(|v| v == "1"),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        write(
+            "settings.ini",
+            &[
+                ("folder", self.folder.trim().to_string()),
+                ("name", self.name.trim().to_string()),
+                ("hotkey", self.hotkey.store()),
+                ("repeat", self.repeat.store()),
+                ("last_tool", (self.last_tool as u8).to_string()),
+            ],
+        )
+    }
+
+    pub fn folder(&self) -> PathBuf {
+        match self.folder.trim() {
+            "" => crate::capture::pictures_dir().join("Screenshots"),
+            f => PathBuf::from(f),
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        if file_name(&self.name).is_none() {
+            return Some("В имени файла ошибка: проверьте знаки после %".into());
+        }
+        if !self.folder.trim().is_empty() && !PathBuf::from(self.folder.trim()).is_absolute() {
+            return Some("Укажите полный путь к папке".into());
+        }
+        if let Some(p) = self.hotkey.problem().or(self.repeat.problem()) {
+            return Some(p.into());
+        }
+        (self.hotkey.is_set() && self.hotkey == self.repeat).then(|| "Для снимка и повтора нужны разные клавиши".into())
+    }
+}
+
+/// Подставить дату в шаблон (strftime). None — шаблон пустой или с ошибкой:
+/// chrono на таком паникует при печати, поэтому он проверяется заранее.
+pub fn expand(template: &str) -> Option<String> {
+    use chrono::format::{Item, StrftimeItems};
+    if template.trim().is_empty() || StrftimeItems::new(template).any(|i| matches!(i, Item::Error)) {
+        return None;
+    }
+    Some(chrono::Local::now().format(template.trim()).to_string())
+}
+
+/// Имя файла по шаблону из настроек: без запрещённых знаков, с расширением картинки.
+pub fn file_name(template: &str) -> Option<String> {
+    let mut s: String = expand(template)?.chars().map(|c| if "<>:\"|?*".contains(c) || c.is_control() { '-' } else { c }).collect();
+    s = s.trim_start_matches(['/', '\\']).to_string();
+    if s.is_empty() || s.ends_with(['/', '\\']) || s.split(['/', '\\']).any(|p| p == "..") {
+        return None;
+    }
+    let low = s.to_lowercase();
+    if ![".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| low.ends_with(e)) {
+        s.push_str(".png");
+    }
+    Some(s)
+}
+
+// ---------- Запомненный стиль ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remembered {
+    pub color: Color32,
+    /// Цвет маркера (хранится отдельно от общего).
+    pub highlight: Color32,
+    pub size: Size,
+    pub fill: bool,
+    pub tool: Tool,
+}
+
+impl Remembered {
+    pub fn load(def: Remembered) -> Self {
+        let m = read("state.ini");
+        let color = |k: &str, d: Color32| m.get(k).and_then(|v| Color32::from_hex(v).ok()).unwrap_or(d);
+        Remembered {
+            color: color("color", def.color),
+            highlight: color("highlight", def.highlight),
+            size: m.get("size").and_then(|v| Size::ALL.into_iter().find(|s| format!("{s:?}") == *v)).unwrap_or(def.size),
+            fill: m.get("fill").map_or(def.fill, |v| v == "1"),
+            tool: m.get("tool").and_then(|v| Tool::ALL.into_iter().find(|t| t.draws() && format!("{t:?}") == *v)).unwrap_or(def.tool),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        write(
+            "state.ini",
+            &[
+                ("color", self.color.to_hex()),
+                ("highlight", self.highlight.to_hex()),
+                ("size", format!("{:?}", self.size)),
+                ("fill", (self.fill as u8).to_string()),
+                ("tool", format!("{:?}", self.tool)),
+            ],
+        )
+    }
+}
+
+/// Последняя область: начало рабочего стола и прямоугольник (x, y, ширина, высота) в снимке.
+pub type Area = ((i32, i32), [i32; 4]);
+
+pub fn load_area() -> Option<Area> {
+    let m = read("area.ini");
+    let v: Vec<i32> = ["ox", "oy", "x", "y", "w", "h"].iter().filter_map(|k| m.get(*k)?.parse().ok()).collect();
+    (v.len() == 6).then(|| ((v[0], v[1]), [v[2], v[3], v[4], v[5]]))
+}
+
+pub fn save_area(((ox, oy), [x, y, w, h]): Area) -> Result<(), String> {
+    let s = |v: i32| v.to_string();
+    write("area.ini", &[("ox", s(ox)), ("oy", s(oy)), ("x", s(x)), ("y", s(y)), ("w", s(w)), ("h", s(h))])
+}
+
+// ---------- Окно настроек ----------
+
+/// Открыть окно настроек отдельным процессом.
+pub fn open_window() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe).arg("--settings").env_remove("POMETKA_APP").spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub struct Window {
+    s: Settings,
+    /// Файл со снимком окна и выход — для проверки без мыши (`POMETKA_SETTINGS_SHOT`).
+    shot: Option<PathBuf>,
+    frames: u32,
+    error: Option<String>,
+}
+
+impl Window {
+    pub fn new(cc: &eframe::CreationContext) -> Self {
+        cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+        Window { s: Settings::load(), shot: std::env::var_os("POMETKA_SETTINGS_SHOT").map(PathBuf::from), frames: 0, error: None }
+    }
+}
+
+fn note(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).color(Color32::from_gray(160)))
+}
+
+fn hotkey_row(ui: &mut egui::Ui, id: &str, h: &mut Hotkey) {
+    ui.horizontal(|ui| {
+        let mac = cfg!(target_os = "macos");
+        ui.add_enabled_ui(h.is_set(), |ui| {
+            ui.checkbox(&mut h.ctrl, if mac { "Control" } else { "Ctrl" });
+            ui.checkbox(&mut h.alt, if mac { "Option" } else { "Alt" });
+            ui.checkbox(&mut h.shift, "Shift");
+            if !cfg!(windows) {
+                ui.checkbox(&mut h.meta, if mac { "Command" } else { "Super" });
+            }
+        });
+        egui::ComboBox::from_id_salt(id).selected_text(if h.is_set() { key_label(&h.key).to_string() } else { "Не назначена".into() }).show_ui(ui, |ui| {
+            if ui.selectable_label(!h.is_set(), "Не назначена").clicked() {
+                *h = Hotkey::default();
+            }
+            for k in key_names() {
+                if ui.selectable_label(h.key == k, key_label(&k)).clicked() {
+                    h.key = k;
+                }
+            }
+        });
+    });
+}
+
+impl eframe::App for Window {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(p) = &self.shot {
+            self.frames += 1;
+            if self.frames == 10 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+            let img = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+            if let Some(img) = img {
+                let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                if let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw) {
+                    let _ = rgba.save(p);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.memory(|m| m.any_popup_open()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0)).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            let s = &mut self.s;
+
+            ui.strong("Куда сохранять по Ctrl+S");
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                let hint = Settings::default().folder().display().to_string();
+                ui.add(egui::TextEdit::singleline(&mut s.folder).hint_text(hint).desired_width(420.0));
+                if action_button(ui, Action::Open, false, true, "Выбрать папку") {
+                    let mut dlg = rfd::FileDialog::new();
+                    if s.folder().exists() {
+                        dlg = dlg.set_directory(s.folder());
+                    }
+                    if let Some(p) = dlg.pick_folder() {
+                        s.folder = p.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            ui.strong("Имя файла");
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(420.0));
+                if action_button(ui, Action::Undo, false, s.name != DEFAULT_NAME, "Вернуть имя по умолчанию") {
+                    s.name = DEFAULT_NAME.into();
+                }
+            });
+            match file_name(&s.name) {
+                Some(n) => note(ui, &format!("Получится: {n}")),
+                None => ui.colored_label(ui.visuals().error_fg_color, "Проверьте знаки после %"),
+            };
+            note(ui, "%Y год, %m месяц, %d день, %H час, %M минута, %S секунда");
+            ui.add_space(8.0);
+
+            #[cfg(target_os = "linux")]
+            let wayland = crate::linux::is_wayland();
+            #[cfg(not(target_os = "linux"))]
+            let wayland = false;
+            if wayland {
+                ui.strong("Горячие клавиши");
+                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — команда «pometka», прошлая область — «pometka --last».");
+            } else {
+                ui.strong("Снимок экрана");
+                hotkey_row(ui, "hk_shot", &mut s.hotkey);
+                ui.strong("Снимок прошлой области");
+                hotkey_row(ui, "hk_last", &mut s.repeat);
+            }
+            ui.add_space(8.0);
+
+            ui.checkbox(&mut s.last_tool, "После выбора области сразу включать последний инструмент");
+            ui.add_space(10.0);
+
+            let problem = s.problem();
+            ui.horizontal(|ui| {
+                let ok = problem.is_none();
+                if action_button(ui, Action::Apply, ok, ok, "Сохранить настройки") {
+                    match s.save() {
+                        Ok(()) => {
+                            reload_background();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => self.error = Some(format!("Не удалось сохранить настройки: {e}")),
+                    }
+                }
+                if action_button(ui, Action::Cancel, false, true, "Закрыть без сохранения — Esc") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            if let Some(e) = problem.as_ref().or(self.error.as_ref()) {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        });
+    }
+}
+
+/// Сообщить фоновому процессу (если он запущен), что клавиши изменились.
+fn reload_background() {
+    #[cfg(windows)]
+    crate::tray::reload();
+    #[cfg(target_os = "linux")]
+    crate::linux::reload();
+    #[cfg(target_os = "macos")]
+    crate::macos::reload();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_round_trip() {
+        for s in ["PrintScreen", "Shift+PrintScreen", "Ctrl+Shift+Alt+S", "Meta+F5", "none"] {
+            assert_eq!(Hotkey::parse(s).unwrap().store(), s);
+        }
+        assert!(Hotkey::parse("Ctrl").is_none());
+        assert!(Hotkey::parse("Ctrl+Ы").is_none());
+        assert!(Hotkey::parse("Shift+S").unwrap().problem().is_some());
+        assert!(Hotkey::parse("Alt+S").unwrap().problem().is_none());
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name("снимок").as_deref(), Some("снимок.png"));
+        assert_eq!(file_name("a:b?.JPG").as_deref(), Some("a-b-.JPG"));
+        assert_eq!(file_name("/x/y.webp").as_deref(), Some("x/y.webp"));
+        for bad in ["", "  ", "%Q", "100%", "../x.png", "x/"] {
+            assert_eq!(file_name(bad), None, "{bad}");
+        }
+        assert!(!file_name(DEFAULT_NAME).unwrap().contains('%'));
+    }
+
+    #[test]
+    fn default_keys_are_valid() {
+        assert_eq!(Settings::default().problem(), None);
+    }
+}

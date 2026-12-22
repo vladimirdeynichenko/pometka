@@ -11,7 +11,17 @@ Terminal=false
 Categories=Graphics;Utility;
 Keywords=screenshot;annotate;capture;скриншот;снимок;
 StartupWMClass=pometka
-Actions=Open;
+Actions=Last;Open;Settings;
+
+[Desktop Action Last]
+Name=Capture last area
+Name[ru]=Снимок прошлой области
+Exec=pometka --last
+
+[Desktop Action Settings]
+Name=Settings
+Name[ru]=Настройки
+Exec=pometka --settings
 
 [Desktop Action Open]
 Name=Open image…

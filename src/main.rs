@@ -17,6 +17,7 @@ mod linux;
 mod macos;
 mod model;
 mod script;
+mod settings;
 mod toolicons;
 #[cfg(windows)]
 mod tray;
@@ -36,6 +37,8 @@ Pometka — снимки экрана с выделением области и 
   -f, --filename ФАЙЛ        открыть картинку в окне редактора (\"-\" — читать из stdin)
   -o, --output-filename ШАБЛОН  имя для Ctrl+S (strftime), по умолчанию
                              pometka-%Y-%m-%d_%H-%M-%S.png в «Изображения/Screenshots»
+      --last                 снимок с уже выделенной прошлой областью
+      --settings             окно настроек: папка, имя файла, горячие клавиши
       --delay СЕК            задержка перед снимком
       --fullscreen           открыть файл на весь экран
       --early-exit           закрыться после копирования или сохранения
@@ -141,6 +144,11 @@ fn main() {
         res.unwrap_or_else(|e| fail(&format!("{p}: {e}")));
         return;
     }
+    if args.contains("--settings") {
+        settings_window();
+        return;
+    }
+    let last = args.contains("--last");
     let file: Option<String> = args.opt_value_from_str(["-f", "--filename"]).unwrap_or(None);
     let output: Option<String> = args.opt_value_from_str(["-o", "--output-filename"]).unwrap_or(None);
     let delay: Option<f32> = args.opt_value_from_str("--delay").unwrap_or(None);
@@ -275,14 +283,28 @@ fn main() {
     }
 
     let opts = app::Options {
-        output: output.unwrap_or_else(|| "pometka-%Y-%m-%d_%H-%M-%S.png".into()),
+        output,
+        last,
         early_exit,
-        fullscreen,
         overlay,
     };
     let script = script::Script::from_env();
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
+        fail(&format!("не удалось открыть окно: {e}"));
+    }
+}
+
+fn settings_window() {
+    capture::make_dpi_aware();
+    let vp = eframe::egui::ViewportBuilder::default()
+        .with_title("Pometka — настройки")
+        .with_app_id("pometka")
+        .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }))
+        .with_inner_size([500.0, 400.0])
+        .with_resizable(false);
+    let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    if let Err(e) = eframe::run_native("Pometka settings", native, Box::new(|cc| Ok(Box::new(settings::Window::new(cc))))) {
         fail(&format!("не удалось открыть окно: {e}"));
     }
 }

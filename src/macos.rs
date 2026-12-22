@@ -26,6 +26,7 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 
 use crate::capture::Desktop;
+use crate::settings::{Hotkey, Settings};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -189,6 +190,38 @@ pub fn quit() {
     }
 }
 
+/// Окно настроек сохранило новые клавиши — перезапустить фоновый процесс, если он работает.
+pub fn reload() {
+    if !tray_running() {
+        return;
+    }
+    let pid = std::fs::read_to_string(pid_file()).ok().and_then(|p| p.trim().parse::<i32>().ok());
+    quit();
+    for _ in 0..40 {
+        if !pid.is_some_and(|p| unsafe { libc_kill(p, 0) } == 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--tray").env_remove("POMETKA_APP").spawn();
+    }
+}
+
+fn mac_key(h: &Hotkey) -> Option<global_hotkey::hotkey::HotKey> {
+    if !h.is_set() {
+        return None;
+    }
+    let mut s = String::new();
+    for (on, n) in [(h.ctrl, "control+"), (h.shift, "shift+"), (h.alt, "alt+"), (h.meta, "super+")] {
+        if on {
+            s.push_str(n);
+        }
+    }
+    s.push_str(&h.key);
+    s.parse().ok()
+}
+
 const AGENT_ID: &str = "io.github.vladimirdeynichenko.pometka";
 
 fn agent_path() -> Option<PathBuf> {
@@ -235,13 +268,17 @@ struct Tray {
     shot_id: tray_icon::menu::MenuId,
     auto_item: tray_icon::menu::CheckMenuItem,
     quit_id: tray_icon::menu::MenuId,
-    hotkey_id: u32,
+    last_id: tray_icon::menu::MenuId,
+    settings_id: tray_icon::menu::MenuId,
+    settings: Settings,
+    hotkey_id: Option<u32>,
+    repeat_id: Option<u32>,
     _hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
     child: Option<std::process::Child>,
 }
 
 impl Tray {
-    fn launch(&mut self, delay: bool) {
+    fn launch(&mut self, delay: bool, last: bool) {
         if let Some(c) = self.child.as_mut() {
             if matches!(c.try_wait(), Ok(None)) {
                 return; // снимок уже открыт
@@ -256,18 +293,26 @@ impl Tray {
             // Из меню: дать меню закрыться, чтобы оно не попало в снимок.
             cmd.args(["--delay", "0.3"]);
         }
+        if last {
+            cmd.arg("--last");
+        }
         self.child = cmd.spawn().ok();
     }
 
     fn poll(&mut self, el: &winit::event_loop::ActiveEventLoop) {
         while let Ok(e) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
-            if e.id == self.hotkey_id && e.state == global_hotkey::HotKeyState::Pressed {
-                self.launch(false);
+            let last = Some(e.id) == self.repeat_id;
+            if (last || Some(e.id) == self.hotkey_id) && e.state == global_hotkey::HotKeyState::Pressed {
+                self.launch(false, last);
             }
         }
         while let Ok(e) = tray_icon::menu::MenuEvent::receiver().try_recv() {
             if e.id == self.shot_id {
-                self.launch(true);
+                self.launch(true, false);
+            } else if e.id == self.last_id {
+                self.launch(true, true);
+            } else if e.id == self.settings_id {
+                let _ = crate::settings::open_window();
             } else if e.id == *self.auto_item.id() {
                 let on = !autostart_enabled();
                 let _ = set_autostart(on);
@@ -299,17 +344,19 @@ impl winit::application::ApplicationHandler for Tray {
 fn build_icon(t: &Tray) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     let menu = Menu::new();
-    let shot = MenuItem::with_id(t.shot_id.clone(), "Снимок экрана   ⌘⇧2", true, None);
+    let title = |text: &str, h: &Hotkey| if h.is_set() { format!("{text}   {}", h.label()) } else { text.to_string() };
+    let shot = MenuItem::with_id(t.shot_id.clone(), title("Снимок экрана", &t.settings.hotkey), true, None);
+    let last = MenuItem::with_id(t.last_id.clone(), title("Снимок прошлой области", &t.settings.repeat), true, None);
+    let set = MenuItem::with_id(t.settings_id.clone(), "Настройки…", true, None);
     let quit = MenuItem::with_id(t.quit_id.clone(), "Выход", true, None);
-    let _ = menu.append_items(&[&shot, &PredefinedMenuItem::separator(), &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[&shot, &last, &PredefinedMenuItem::separator(), &set, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
     let n = 44;
     let icon = tray_icon::Icon::from_rgba(crate::icon::render(n), n as u32, n as u32).ok()?;
-    tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Pometka — снимок экрана: ⌘⇧2").with_icon(icon).build().ok()
+    tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(title("Pometka", &t.settings.hotkey)).with_icon(icon).build().ok()
 }
 
 /// `pometka --tray`: значок в строке меню и горячая клавиша ⌘⇧2.
 pub fn run() -> Result<(), String> {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
     if tray_running() {
@@ -321,19 +368,26 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let _ = std::fs::write(pid_file(), std::process::id().to_string());
 
-    let hotkey = HotKey::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::Digit2);
+    let settings = Settings::load();
     let manager = global_hotkey::GlobalHotKeyManager::new().ok();
-    if let Some(m) = &manager {
-        if let Err(e) = m.register(hotkey) {
-            eprintln!("pometka: горячая клавиша ⌘⇧2 занята: {e}");
+    let register = |h: &Hotkey| {
+        let key = mac_key(h)?;
+        if let Err(e) = manager.as_ref()?.register(key) {
+            eprintln!("pometka: горячая клавиша {} занята: {e}", h.label());
         }
-    }
+        Some(key.id())
+    };
+    let (hotkey_id, repeat_id) = (register(&settings.hotkey), register(&settings.repeat));
     let mut tray = Tray {
         _icon: None,
         shot_id: tray_icon::menu::MenuId::new("shot"),
         auto_item: tray_icon::menu::CheckMenuItem::with_id("auto", "Запускать при входе в систему", true, autostart_enabled(), None),
         quit_id: tray_icon::menu::MenuId::new("quit"),
-        hotkey_id: hotkey.id(),
+        last_id: tray_icon::menu::MenuId::new("last"),
+        settings_id: tray_icon::menu::MenuId::new("settings"),
+        settings,
+        hotkey_id,
+        repeat_id,
         _hotkeys: manager,
         child: None,
     };

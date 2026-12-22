@@ -39,6 +39,8 @@ if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
   echo "Pometka установлена в $bin."
   echo "Wayland: назначьте клавише Print Screen команду «$bin/pometka» в настройках клавиатуры"
   echo "(GNOME: Параметры → Клавиатура → Комбинации клавиш; KDE: Параметры → Комбинации клавиш)."
+  echo "В GNOME сначала освободите клавишу от встроенного снимка экрана:"
+  echo "  gsettings set org.gnome.shell.keybindings show-screenshot-ui \"[]\""
 else
   mkdir -p "$autostart"
   cat > "$autostart/pometka-tray.desktop" <<EOD

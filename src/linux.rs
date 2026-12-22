@@ -123,6 +123,16 @@ fn portal_shot(interactive: bool) -> Result<image::RgbaImage, String> {
 /// Запустить `pometka --hold-clipboard` и передать ему картинку через stdin
 /// (ширина и высота — u32 LE, затем RGBA). Возвращается, когда данные переданы.
 pub fn spawn_clipboard_holder(img: &RgbaImage) -> Result<(), String> {
+    let (w, h) = img.dimensions();
+    spawn_holder(w, h, img.as_raw())
+}
+
+/// То же для текста: размеры нулевые, дальше UTF-8.
+pub fn spawn_text_holder(text: &str) -> Result<(), String> {
+    spawn_holder(0, 0, text.as_bytes())
+}
+
+fn spawn_holder(w: u32, h: u32, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -133,8 +143,7 @@ pub fn spawn_clipboard_holder(img: &RgbaImage) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("не запускается процесс буфера обмена: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("нет stdin у процесса буфера обмена")?;
-    let (w, h) = img.dimensions();
-    stdin.write_all(&w.to_le_bytes()).and_then(|_| stdin.write_all(&h.to_le_bytes())).and_then(|_| stdin.write_all(img.as_raw())).map_err(|e| format!("не передаётся картинка в буфер обмена: {e}"))?;
+    stdin.write_all(&w.to_le_bytes()).and_then(|_| stdin.write_all(&h.to_le_bytes())).and_then(|_| stdin.write_all(data)).map_err(|e| format!("не передаются данные в буфер обмена: {e}"))?;
     Ok(())
 }
 
@@ -149,12 +158,17 @@ pub fn hold_clipboard() -> i32 {
     }
     let w = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let h = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-    if buf.len() != 8 + w * h * 4 {
-        return 1;
-    }
     buf.drain(..8);
-    let data = arboard::ImageData { width: w, height: h, bytes: buf.into() };
-    match arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data)) {
+    let res = if (w, h) == (0, 0) {
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        arboard::Clipboard::new().and_then(|mut c| c.set().wait().text(text))
+    } else if buf.len() == w * h * 4 {
+        let data = arboard::ImageData { width: w, height: h, bytes: buf.into() };
+        arboard::Clipboard::new().and_then(|mut c| c.set().wait().image(data))
+    } else {
+        return 1;
+    };
+    match res {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("pometka: буфер обмена: {e}");
@@ -185,6 +199,44 @@ pub fn quit() {
     }
 }
 
+/// Окно настроек сохранило новые клавиши — перезапустить фоновый процесс, если он работает.
+pub fn reload() {
+    let Ok(pid) = std::fs::read_to_string(pid_file()) else { return };
+    let proc = PathBuf::from(format!("/proc/{}", pid.trim()));
+    if !proc.exists() {
+        return;
+    }
+    quit();
+    // Клавиши освобождаются вместе с процессом.
+    for _ in 0..40 {
+        if !proc.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--tray").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
+}
+
+/// Код символа X11 и модификаторы сочетания.
+fn x_key(h: &crate::settings::Hotkey) -> Option<(u32, ModMask)> {
+    let sym = match h.key.as_str() {
+        "" => return None,
+        "PrintScreen" => 0xff61,
+        "Insert" => 0xff63,
+        k if k.len() == 1 => k.to_ascii_lowercase().as_bytes()[0] as u32,
+        k => 0xffbd + k[1..].parse::<u32>().ok()?, // F1 = 0xffbe
+    };
+    let mut m = ModMask::default();
+    for (on, bit) in [(h.ctrl, ModMask::CONTROL), (h.shift, ModMask::SHIFT), (h.alt, ModMask::M1), (h.meta, ModMask::M4)] {
+        if on {
+            m |= bit;
+        }
+    }
+    Some((sym, m))
+}
+
 /// `pometka --tray`: фоновый процесс, перехватывающий Print Screen (только X11).
 pub fn run() -> Result<(), String> {
     if is_wayland() {
@@ -201,22 +253,25 @@ pub fn run() -> Result<(), String> {
     let root = conn.setup().roots[screen_num].root;
     let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
     let map = conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
-    const XK_PRINT: u32 = 0xff61;
     let per = map.keysyms_per_keycode as usize;
-    let codes: Vec<u8> = map
-        .keysyms
-        .chunks(per.max(1))
-        .enumerate()
-        .filter(|(_, syms)| syms.contains(&XK_PRINT))
-        .map(|(i, _)| min + i as u8)
-        .collect();
-    if codes.is_empty() {
-        return Err("на клавиатуре нет клавиши Print Screen".into());
+    let set = crate::settings::Settings::load();
+    // (код клавиши, модификаторы, снимок прошлой области)
+    let mut keys: Vec<(u8, ModMask, bool)> = Vec::new();
+    for (h, last) in [(&set.hotkey, false), (&set.repeat, true)] {
+        let Some((sym, mods)) = x_key(h) else { continue };
+        let n = keys.len();
+        keys.extend(map.keysyms.chunks(per.max(1)).enumerate().filter(|(_, syms)| syms.contains(&sym)).map(|(i, _)| (min + i as u8, mods, last)));
+        if keys.len() == n {
+            eprintln!("pometka: на клавиатуре нет клавиши {}", h.label());
+        }
     }
-    // Без модификаторов, с учётом Num Lock и Caps Lock; Alt+Print остаётся системным.
-    for &code in &codes {
+    if keys.is_empty() {
+        return Err("горячие клавиши не назначены или их нет на клавиатуре".into());
+    }
+    // С учётом Num Lock и Caps Lock; другие сочетания остаются системе.
+    for &(code, mods, _) in &keys {
         for m in [ModMask::default(), ModMask::M2, ModMask::LOCK, ModMask::M2 | ModMask::LOCK] {
-            conn.grab_key(true, root, m, code, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|e| e.to_string())?;
+            conn.grab_key(true, root, mods | m, code, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|e| e.to_string())?;
         }
     }
     conn.change_window_attributes(root, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS))
@@ -228,11 +283,16 @@ pub fn run() -> Result<(), String> {
     let mut children: Vec<std::process::Child> = Vec::new();
     loop {
         let ev = conn.wait_for_event().map_err(|e| e.to_string())?;
-        if let Event::KeyPress(_) = ev {
+        if let Event::KeyPress(e) = ev {
+            let state = u16::from(e.state) & u16::from(ModMask::CONTROL | ModMask::SHIFT | ModMask::M1 | ModMask::M4);
+            let Some(&(_, _, last)) = keys.iter().find(|(c, m, _)| *c == e.detail && u16::from(*m) == state) else { continue };
             children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
             let mut cmd = std::process::Command::new(&exe);
             if let Ok(a) = std::env::var("POMETKA_TRAY_ARGS") {
                 cmd.args(a.split_whitespace());
+            }
+            if last {
+                cmd.arg("--last");
             }
             if let Ok(c) = cmd.spawn() {
                 children.push(c);

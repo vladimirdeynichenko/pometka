@@ -18,14 +18,16 @@ use tiny_skia::Pixmap;
 
 use crate::model::{self, Annotation, Shape, Size, Tool};
 use crate::script::Script;
+use crate::settings::{self, Remembered, Settings};
 
 pub const FONT_FAMILY: &str = "annot";
 
 pub struct Options {
-    /// Шаблон имени для быстрого сохранения (формат chrono).
-    pub output: String,
+    /// Шаблон имени из командной строки (формат chrono); None — папка и имя из настроек.
+    pub output: Option<String>,
+    /// Сразу выделить прошлую область.
+    pub last: bool,
     pub early_exit: bool,
-    pub fullscreen: bool,
     /// Режим как во Flameshot: окно поверх всех мониторов, сначала выделение области.
     pub overlay: Option<Overlay>,
 }
@@ -69,7 +71,21 @@ struct TextDraft {
     pos: Pos2,
     text: String,
     color: Color32,
+    size: Size,
     font_px: f32,
+    /// Место ввода — байтовый индекс в `text`.
+    caret: usize,
+    /// Правится уже готовая надпись с этим номером.
+    edit: Option<usize>,
+}
+
+/// Перетаскивание конца линии или угла фигуры: какую координату какой точки (a или b) менять.
+#[derive(Clone, Copy)]
+struct AnnEdit {
+    i: usize,
+    x_of_b: bool,
+    y_of_b: bool,
+    changed: bool,
 }
 
 pub struct App {
@@ -106,6 +122,22 @@ pub struct App {
     selected: Option<usize>,
     move_last: Option<Pos2>,
     moved: bool,
+    ann_edit: Option<AnnEdit>,
+    /// Цвет выбранной пометки меняют в палитре: (пометка, длина отмены) — один шаг отмены на всё движение.
+    color_run: Option<(usize, usize)>,
+
+    settings: Settings,
+    /// Стиль, который уже записан на диск.
+    saved: Remembered,
+    /// Последний инструмент рисования.
+    last_tool: Tool,
+    /// Читать и писать настройки (в сценариях проверки — только с POMETKA_CONFIG_DIR).
+    persist: bool,
+    has_area: bool,
+    /// Точка картинки под курсором.
+    hover: Option<Pos2>,
+    /// Для сценариев: курсор в этой точке картинки.
+    pub fake_hover: Option<Pos2>,
 
     zoom: Option<f32>,
     pan: Vec2,
@@ -145,6 +177,12 @@ impl App {
         cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
 
         let base = model::pixmap_from_rgba(&img);
+        let persist = script.is_none() || std::env::var_os("POMETKA_CONFIG_DIR").is_some();
+        let settings = if persist { Settings::load() } else { Settings::default() };
+        let mut saved = Remembered { color: PALETTE[0], highlight: PALETTE[2], size: Size::Medium, fill: false, tool: Tool::Arrow };
+        if persist {
+            saved = Remembered::load(saved);
+        }
         let mut app = App {
             composed: base.clone(),
             base,
@@ -157,10 +195,10 @@ impl App {
             partial: None,
             hidden: None,
             tool: if opts.overlay.is_some() { Tool::Crop } else { Tool::Arrow },
-            color: PALETTE[0],
-            other_color: Color32::from_rgb(0xff, 0xd7, 0x00),
-            size: Size::Medium,
-            fill: false,
+            color: saved.color,
+            other_color: saved.highlight,
+            size: saved.size,
+            fill: saved.fill,
             draft: None,
             crop_draft: None,
             crop_edit: None,
@@ -172,6 +210,15 @@ impl App {
             selected: None,
             move_last: None,
             moved: false,
+            ann_edit: None,
+            color_run: None,
+            settings,
+            last_tool: saved.tool,
+            saved,
+            persist,
+            has_area: persist && settings::load_area().is_some(),
+            hover: None,
+            fake_hover: None,
             zoom: None,
             pan: Vec2::ZERO,
             view: (Pos2::ZERO, 1.0),
@@ -181,6 +228,11 @@ impl App {
             script,
         };
         app.reset_res();
+        if app.overlay.is_none() {
+            app.set_tool(app.last_tool);
+        } else if app.opts.last {
+            app.use_last_area();
+        }
         app
     }
 
@@ -206,32 +258,182 @@ impl App {
         self.draft = None;
         self.text = None;
         self.selected = None;
+        self.hidden = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
         self.dirty = true;
         self.reset_res();
     }
 
-    fn width(&self) -> f32 {
-        3.0 * self.size.mul() * self.res
+    fn font_px(&self, size: Size) -> f32 {
+        (14.0 + 10.0 * size.mul()) * self.res
     }
 
-    fn font_px(&self) -> f32 {
-        (14.0 + 10.0 * self.size.mul()) * self.res
-    }
-
-    /// Кегль номерка: компактнее текста (на «средней» толщине кружок около 36 px).
-    fn marker_px(&self) -> f32 {
-        (12.0 + 6.0 * self.size.mul()) * self.res
-    }
-
-    /// Толщина маркера: заметно толще кисти, примерно в строку текста.
-    fn highlight_width(&self) -> f32 {
-        (14.0 + 8.0 * self.size.mul()) * self.res
+    /// Толщина линии и кегль для фигуры при выбранной толщине.
+    fn metrics(&self, shape: &Shape, size: Size) -> (f32, f32) {
+        let m = size.mul();
+        match shape {
+            // Маркер заметно толще кисти, примерно в строку текста.
+            Shape::Highlight { .. } => ((14.0 + 8.0 * m) * self.res, self.font_px(size)),
+            // Номерок компактнее текста (на «средней» толщине кружок около 36 px).
+            Shape::Marker { .. } => (3.0 * m * self.res, (12.0 + 6.0 * m) * self.res),
+            _ => (3.0 * m * self.res, self.font_px(size)),
+        }
     }
 
     fn annotation(&self, shape: Shape) -> Annotation {
-        Annotation { shape, color: self.color, width: self.width(), font_px: self.font_px() }
+        let (width, font_px) = self.metrics(&shape, self.size);
+        Annotation { shape, color: self.color, size: self.size, width, font_px }
+    }
+
+    // ---------- Стиль: выбранной пометки, набираемого текста или следующих пометок ----------
+
+    fn selected_ann(&self) -> Option<&Annotation> {
+        self.selected.and_then(|i| self.st.anns.get(i))
+    }
+
+    fn cur_color(&self) -> Color32 {
+        self.text.as_ref().map(|t| t.color).or(self.selected_ann().map(|a| a.color)).unwrap_or(self.color)
+    }
+
+    fn cur_size(&self) -> Size {
+        self.text.as_ref().map(|t| t.size).or(self.selected_ann().map(|a| a.size)).unwrap_or(self.size)
+    }
+
+    fn cur_fill(&self) -> bool {
+        match self.selected_ann().map(|a| &a.shape) {
+            Some(Shape::Rect { fill, .. } | Shape::Ellipse { fill, .. }) => *fill,
+            _ => self.fill,
+        }
+    }
+
+    /// `run` — цвет тянут в палитре: все промежуточные значения отменяются одним шагом.
+    pub fn set_color(&mut self, c: Color32, run: bool) {
+        if let Some(t) = self.text.as_mut() {
+            t.color = c;
+            if t.edit.is_some() {
+                return;
+            }
+        } else if let Some(i) = self.selected.filter(|i| *i < self.st.anns.len()) {
+            if self.st.anns[i].color != c {
+                if !run || self.color_run != Some((i, self.undo.len())) {
+                    self.push_undo();
+                }
+                self.color_run = run.then_some((i, self.undo.len()));
+                self.st.anns[i].color = c;
+                self.dirty = true;
+            }
+            return;
+        }
+        self.color = c;
+    }
+
+    pub fn set_size(&mut self, s: Size) {
+        let px = self.font_px(s);
+        if let Some(t) = self.text.as_mut() {
+            t.size = s;
+            t.font_px = px;
+            if t.edit.is_some() {
+                return;
+            }
+        } else if let Some(i) = self.selected.filter(|i| *i < self.st.anns.len()) {
+            if self.st.anns[i].size != s {
+                self.push_undo();
+                let (width, font_px) = self.metrics(&self.st.anns[i].shape, s);
+                let a = &mut self.st.anns[i];
+                (a.size, a.width, a.font_px) = (s, width, font_px);
+                self.dirty = true;
+            }
+            return;
+        }
+        self.size = s;
+    }
+
+    pub fn toggle_fill(&mut self) {
+        if let Some(i) = self.selected.filter(|i| matches!(self.st.anns.get(*i).map(|a| &a.shape), Some(Shape::Rect { .. } | Shape::Ellipse { .. }))) {
+            self.push_undo();
+            if let Shape::Rect { fill, .. } | Shape::Ellipse { fill, .. } = &mut self.st.anns[i].shape {
+                *fill = !*fill;
+            }
+            self.dirty = true;
+        } else {
+            self.fill = !self.fill;
+        }
+    }
+
+    // ---------- Память между запусками ----------
+
+    fn remember(&mut self) {
+        let hl = self.tool == Tool::Highlight;
+        let (color, highlight) = if hl { (self.other_color, self.color) } else { (self.color, self.other_color) };
+        let now = Remembered { color, highlight, size: self.size, fill: self.fill, tool: self.last_tool };
+        if self.persist && now != self.saved {
+            if let Err(e) = now.save() {
+                eprintln!("pometka: {e}");
+            }
+            self.saved = now;
+        }
+    }
+
+    fn remember_area(&mut self) {
+        if let (true, Some(ov), Some(c)) = (self.persist, &self.overlay, self.st.crop) {
+            let area = (ov.origin, [c.min.x, c.min.y, c.width(), c.height()].map(|v| v.round() as i32));
+            if let Err(e) = settings::save_area(area) {
+                eprintln!("pometka: {e}");
+            }
+        }
+    }
+
+    /// Выделить ту же область, что в прошлом снимке.
+    pub fn use_last_area(&mut self) {
+        let Some(ov) = &self.overlay else { return };
+        let Some((o, [x, y, w, h])) = self.persist.then(settings::load_area).flatten() else {
+            self.toast("Прошлой области ещё нет: она запоминается после копирования или сохранения");
+            return;
+        };
+        // На Windows начало снимка сдвигается, если монитор добавили слева или сверху.
+        // На Mac снимается один экран, область берётся относительно него.
+        let (dx, dy) = if cfg!(target_os = "macos") { (0, 0) } else { (o.0 - ov.origin.0, o.1 - ov.origin.1) };
+        let r = Rect::from_min_size(pos2((x + dx) as f32, (y + dy) as f32), vec2(w as f32, h as f32));
+        let r = r.intersect(Rect::from_min_size(Pos2::ZERO, self.image_size()));
+        if r.width() < 4.0 || r.height() < 4.0 {
+            self.toast("Прошлая область не помещается на экранах");
+            return;
+        }
+        self.crop_draft = None;
+        self.push_undo();
+        self.st.crop = Some(r);
+        self.area_picked();
+    }
+
+    /// Область выбрана: дальше можно двигать её или сразу рисовать.
+    fn area_picked(&mut self) {
+        let t = if self.settings.last_tool { self.last_tool } else { Tool::Select };
+        self.set_tool(t);
+    }
+
+    /// Пипетка: цвет точки под курсором — в буфер обмена и для рисования.
+    pub fn pick_color(&mut self) {
+        let Some(c) = self.hover.and_then(|p| self.pixel(p)) else { return };
+        self.set_color(c, false);
+        let hex = hex(c);
+        #[cfg(target_os = "linux")]
+        let res = crate::linux::spawn_text_holder(&hex);
+        #[cfg(not(target_os = "linux"))]
+        let res = arboard::Clipboard::new().and_then(|mut b| b.set_text(hex.clone())).map_err(|e| e.to_string());
+        match res {
+            Ok(()) => self.toast(format!("Цвет {hex} скопирован и выбран для пометок")),
+            Err(e) => self.toast(format!("Цвет {hex} выбран, но не скопирован: {e}")),
+        }
+    }
+
+    /// Цвет точки исходного снимка, без пометок.
+    fn pixel(&self, p: Pos2) -> Option<Color32> {
+        if p.x < 0.0 || p.y < 0.0 {
+            return None;
+        }
+        let c = self.base.pixel(p.x as u32, p.y as u32)?.demultiply();
+        Some(Color32::from_rgb(c.red(), c.green(), c.blue()))
     }
 
     fn push_undo(&mut self) {
@@ -267,6 +469,9 @@ impl App {
             std::mem::swap(&mut self.color, &mut self.other_color);
         }
         self.tool = t;
+        if t.draws() {
+            self.last_tool = t;
+        }
     }
 
     /// Какие стороны выделения под точкой (с допуском в 8 точек экрана).
@@ -291,9 +496,72 @@ impl App {
         }
     }
 
+    /// Точки, за которые меняют форму пометки: концы линии или углы фигуры.
+    fn ann_handles(&self, i: usize) -> Vec<(Pos2, bool, bool)> {
+        match self.st.anns.get(i).map(|a| &a.shape) {
+            Some(Shape::Line { a, b } | Shape::Arrow { a, b }) => vec![(*a, false, false), (*b, true, true)],
+            Some(Shape::Rect { a, b, .. } | Shape::Ellipse { a, b, .. } | Shape::Blur { a, b } | Shape::Pixelate { a, b }) => {
+                vec![(*a, false, false), (pos2(b.x, a.y), true, false), (pos2(a.x, b.y), false, true), (*b, true, true)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_hit(&self, p: Pos2) -> Option<AnnEdit> {
+        let i = self.selected?;
+        let tol = 8.0 / self.view.1.max(0.01);
+        let (_, x_of_b, y_of_b) = self.ann_handles(i).into_iter().filter(|(q, ..)| q.distance(p) <= tol).min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)))?;
+        Some(AnnEdit { i, x_of_b, y_of_b, changed: false })
+    }
+
+    /// Верхняя пометка под точкой.
+    fn ann_at(&self, p: Pos2) -> Option<usize> {
+        self.st.anns.iter().rposition(|a| a.bounds(self.font.as_ref()).contains(p))
+    }
+
+    /// Открыть готовую надпись для правки.
+    fn edit_text(&mut self, i: usize, p: Pos2) {
+        let Some(Annotation { shape: Shape::Text { pos, text }, color, size, font_px, .. }) = self.st.anns.get(i) else { return };
+        let caret = self.font.as_ref().map_or(text.len(), |f| model::caret_at(f, text, *font_px, p - *pos));
+        self.text = Some(TextDraft { pos: *pos, text: text.clone(), color: *color, size: *size, font_px: *font_px, caret, edit: Some(i) });
+        self.selected = None;
+        self.hidden = Some(i);
+        self.dirty = true;
+    }
+
+    pub fn double_click(&mut self, p: Pos2) {
+        if self.tool == Tool::Select && self.text.is_none() {
+            if let Some(i) = self.selected {
+                self.edit_text(i, p);
+            }
+        }
+    }
+
     pub fn pointer_down(&mut self, p: Pos2) {
         let size = self.image_size();
-        if self.overlay.is_some() && self.text.is_none() {
+        let typing = self.text.is_some();
+        if let Some(t) = self.text.as_mut() {
+            let f = self.font.as_ref();
+            let sz = f.map_or(vec2(t.font_px, t.font_px), |f| model::measure_text(f, &t.text, t.font_px));
+            if Rect::from_min_size(t.pos, sz.max(vec2(t.font_px * 0.5, t.font_px))).expand(4.0).contains(p) {
+                // Щелчок внутри набираемого текста ставит курсор.
+                if let Some(f) = f {
+                    t.caret = model::caret_at(f, &t.text, t.font_px, p - t.pos);
+                }
+                return;
+            }
+            self.commit_text();
+        }
+        if self.tool == Tool::Select {
+            if let Some(h) = self.handle_hit(p) {
+                self.push_undo();
+                self.hidden = Some(h.i);
+                self.dirty = true;
+                self.ann_edit = Some(h);
+                return;
+            }
+        }
+        if self.overlay.is_some() && !typing {
             if let Some(e) = self.crop_hit(p) {
                 self.start_crop_edit(p, e);
                 return;
@@ -301,8 +569,7 @@ impl App {
         }
         match self.tool {
             Tool::Select => {
-                let font = self.font.clone();
-                self.selected = self.st.anns.iter().rposition(|a| a.bounds(font.as_ref()).contains(p));
+                self.selected = self.ann_at(p);
                 if self.selected.is_none() && self.overlay.is_some() && self.st.crop.is_some_and(|c| c.contains(p)) {
                     // Как во Flameshot: без инструмента перетаскивание двигает выделение.
                     self.start_crop_edit(p, [true; 4]);
@@ -314,6 +581,10 @@ impl App {
                     self.moved = false;
                     self.hidden = Some(i);
                     self.dirty = true;
+                } else if self.overlay.is_some() {
+                    // Мимо области и пометок — новое выделение взамен прежнего.
+                    let p = p.clamp(Pos2::ZERO, size.to_pos2());
+                    self.crop_draft = Some((p, p));
                 }
             }
             Tool::Crop => {
@@ -325,22 +596,21 @@ impl App {
             Tool::Arrow => self.draft = Some(self.annotation(Shape::Arrow { a: p, b: p })),
             Tool::Rect => self.draft = Some(self.annotation(Shape::Rect { a: p, b: p, fill: self.fill })),
             Tool::Ellipse => self.draft = Some(self.annotation(Shape::Ellipse { a: p, b: p, fill: self.fill })),
-            Tool::Highlight => {
-                let mut a = self.annotation(Shape::Highlight { pts: vec![p] });
-                a.width = self.highlight_width();
-                self.draft = Some(a);
-            }
+            Tool::Highlight => self.draft = Some(self.annotation(Shape::Highlight { pts: vec![p] })),
             Tool::Blur => self.draft = Some(self.annotation(Shape::Blur { a: p, b: p })),
             Tool::Pixelate => self.draft = Some(self.annotation(Shape::Pixelate { a: p, b: p })),
             Tool::Marker => {
                 let n = self.st.anns.iter().filter(|a| matches!(a.shape, Shape::Marker { .. })).count() as u32 + 1;
-                let mut a = self.annotation(Shape::Marker { c: p, n });
-                a.font_px = self.marker_px();
-                self.commit(a);
+                self.commit(self.annotation(Shape::Marker { c: p, n }));
             }
             Tool::Text => {
-                self.commit_text();
-                self.text = Some(TextDraft { pos: p, text: String::new(), color: self.color, font_px: self.font_px() });
+                match self.ann_at(p).filter(|i| matches!(self.st.anns[*i].shape, Shape::Text { .. })) {
+                    Some(i) => self.edit_text(i, p),
+                    None => {
+                        let font_px = self.font_px(self.size);
+                        self.text = Some(TextDraft { pos: p, text: String::new(), color: self.color, size: self.size, font_px, caret: 0, edit: None });
+                    }
+                }
             }
         }
     }
@@ -366,6 +636,24 @@ impl App {
                 ce.changed |= Some(r) != self.st.crop;
                 self.st.crop = Some(r);
             }
+            return;
+        }
+        if let Some(e) = self.ann_edit.as_mut() {
+            let Some(ann) = self.st.anns.get_mut(e.i) else { return };
+            match &mut ann.shape {
+                Shape::Line { a, b } | Shape::Arrow { a, b } => {
+                    let (moving, fixed) = if e.x_of_b { (b, *a) } else { (a, *b) };
+                    *moving = if shift { snap_angle(fixed, p) } else { p };
+                }
+                Shape::Rect { a, b, .. } | Shape::Ellipse { a, b, .. } | Shape::Blur { a, b } | Shape::Pixelate { a, b } => {
+                    let fixed = pos2(if e.x_of_b { a.x } else { b.x }, if e.y_of_b { a.y } else { b.y });
+                    let p = if shift { square(fixed, p) } else { p };
+                    *(if e.x_of_b { &mut b.x } else { &mut a.x }) = p.x;
+                    *(if e.y_of_b { &mut b.y } else { &mut a.y }) = p.y;
+                }
+                _ => {}
+            }
+            e.changed = true;
             return;
         }
         if let (Some(i), Some(last)) = (self.selected, self.move_last) {
@@ -415,6 +703,14 @@ impl App {
             }
             return;
         }
+        if let Some(e) = self.ann_edit.take() {
+            if !e.changed {
+                self.undo.pop();
+            }
+            self.hidden = None;
+            self.dirty = true;
+            return;
+        }
         if self.move_last.take().is_some() {
             if !self.moved {
                 self.undo.pop();
@@ -427,15 +723,18 @@ impl App {
             let r = Rect::from_two_pos(a, b);
             let picked = if r.width() >= 4.0 && r.height() >= 4.0 {
                 Some(Rect::from_min_max(r.min.round(), r.max.round()))
+            } else if self.st.crop.is_some() {
+                // Клик без перетаскивания не сбрасывает уже выбранную область.
+                None
             } else {
-                // Клик без перетаскивания в оверлее — весь монитор под курсором.
+                // Области ещё нет: клик в оверлее — весь монитор под курсором.
                 self.overlay.as_ref().and_then(|o| o.monitor_at(a))
             };
             if let Some(c) = picked {
                 self.push_undo();
                 self.st.crop = Some(c);
                 if self.overlay.is_some() {
-                    self.tool = Tool::Select;
+                    self.area_picked();
                 } else {
                     self.toast(format!("Обрезка {}×{} — Esc в режиме обрезки сбрасывает", c.width(), c.height()));
                 }
@@ -457,21 +756,73 @@ impl App {
 
     pub fn type_text(&mut self, s: &str) {
         if let Some(t) = self.text.as_mut() {
-            t.text.push_str(s);
+            let s = s.replace('\r', "");
+            t.text.insert_str(t.caret, &s);
+            t.caret += s.len();
         }
     }
 
+    /// Правка набираемого текста: перемещение курсора и удаление.
+    pub fn text_key(&mut self, key: Key) {
+        let Some(t) = self.text.as_mut() else { return };
+        let c = t.caret;
+        let prev = t.text[..c].char_indices().next_back().map_or(c, |(i, _)| i);
+        let next = t.text[c..].chars().next().map_or(c, |ch| c + ch.len_utf8());
+        let home = t.text[..c].rfind('\n').map_or(0, |i| i + 1);
+        let end = t.text[c..].find('\n').map_or(t.text.len(), |i| c + i);
+        // Позиция в другой строке на том же номере знака.
+        let col = t.text[home..c].chars().count();
+        let at_col = |s: usize, e: usize| t.text[s..e].char_indices().nth(col).map_or(e, |(i, _)| s + i);
+        t.caret = match key {
+            Key::ArrowLeft => prev,
+            Key::ArrowRight => next,
+            Key::Home => home,
+            Key::End => end,
+            Key::ArrowUp if home > 0 => at_col(t.text[..home - 1].rfind('\n').map_or(0, |i| i + 1), home - 1),
+            Key::ArrowDown if end < t.text.len() => at_col(end + 1, t.text[end + 1..].find('\n').map_or(t.text.len(), |i| end + 1 + i)),
+            Key::Backspace => {
+                t.text.replace_range(prev..c, "");
+                prev
+            }
+            Key::Delete => {
+                t.text.replace_range(c..next, "");
+                c
+            }
+            _ => c,
+        };
+    }
+
     pub fn commit_text(&mut self) {
-        if let Some(t) = self.text.take() {
-            if !t.text.trim().is_empty() {
-                let a = Annotation { shape: Shape::Text { pos: t.pos, text: t.text }, color: t.color, width: self.width(), font_px: t.font_px };
+        let Some(t) = self.text.take() else { return };
+        let empty = t.text.trim().is_empty();
+        let shape = Shape::Text { pos: t.pos, text: t.text };
+        let (width, font_px) = self.metrics(&shape, t.size);
+        let a = Annotation { shape, color: t.color, size: t.size, width, font_px };
+        let Some(i) = t.edit else {
+            if !empty {
                 self.commit(a);
             }
+            return;
+        };
+        self.hidden = None;
+        self.dirty = true;
+        let Some(old) = self.st.anns.get(i) else { return };
+        let same = matches!((&old.shape, &a.shape), (Shape::Text { text: x, .. }, Shape::Text { text: y, .. }) if x == y);
+        if same && old.color == a.color && old.size == a.size {
+            return;
+        }
+        self.push_undo();
+        if empty {
+            // Стёрли весь текст — надпись больше не нужна.
+            self.st.anns.remove(i);
+        } else {
+            self.st.anns[i] = a;
         }
     }
 
     pub fn undo(&mut self) {
         self.commit_text();
+        self.color_run = None;
         if let Some(s) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.st, s));
             self.selected = None;
@@ -501,7 +852,7 @@ impl App {
         self.push_undo();
         self.st.crop = Some(Rect::from_min_size(Pos2::ZERO, self.image_size()));
         if self.overlay.is_some() && self.tool == Tool::Crop {
-            self.tool = Tool::Select;
+            self.area_picked();
         }
     }
 
@@ -546,6 +897,7 @@ impl App {
             self.recompose();
             self.dirty = true; // текстуру тоже обновить
         }
+        self.remember_area();
         model::pixmap_to_rgba(&self.composed, self.st.crop)
     }
 
@@ -595,13 +947,9 @@ impl App {
     }
 
     fn default_path(&self) -> PathBuf {
-        let name = chrono::Local::now().format(&self.opts.output).to_string();
-        let p = PathBuf::from(&name);
-        if p.is_absolute() {
-            p
-        } else {
-            crate::capture::pictures_dir().join("Screenshots").join(p)
-        }
+        // `join` с полным путём из -o возвращает сам этот путь.
+        let name = self.opts.output.as_deref().and_then(settings::expand).or_else(|| settings::file_name(&self.settings.name));
+        self.settings.folder().join(name.unwrap_or_else(|| "pometka.png".into()))
     }
 
     pub fn quick_save(&mut self) -> bool {
@@ -784,11 +1132,6 @@ impl App {
                 match e {
                     Event::Text(s) => self.type_text(&s),
                     Event::Paste(s) => self.type_text(&s),
-                    Event::Key { key: Key::Backspace, pressed: true, .. } => {
-                        if let Some(t) = self.text.as_mut() {
-                            t.text.pop();
-                        }
-                    }
                     Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
                         if modifiers.command {
                             self.commit_text();
@@ -797,6 +1140,7 @@ impl App {
                         }
                     }
                     Event::Key { key: Key::Escape, pressed: true, .. } => self.commit_text(),
+                    Event::Key { key, pressed: true, .. } => self.text_key(key),
                     _ => {}
                 }
             }
@@ -833,6 +1177,9 @@ impl App {
                 self.set_zoom(Some(1.0 / ppp));
             }
         } else {
+            if act(Modifiers::NONE, Key::L) {
+                self.use_last_area();
+            }
             // Стрелки — сдвиг выделения на 1 px, Shift+стрелки — размер.
             for (k, d) in [(Key::ArrowLeft, vec2(-1.0, 0.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowDown, vec2(0.0, 1.0))] {
                 if act(Modifiers::SHIFT, k) {
@@ -874,11 +1221,14 @@ impl App {
             }
         }
         if act(Modifiers::NONE, Key::F) {
-            self.fill = !self.fill;
+            self.toggle_fill();
+        }
+        if act(Modifiers::NONE, Key::K) {
+            self.pick_color();
         }
         for (k, s) in [(Key::Num1, Size::Small), (Key::Num2, Size::Medium), (Key::Num3, Size::Large)] {
             if act(Modifiers::NONE, k) {
-                self.size = s;
+                self.set_size(s);
             }
         }
     }
@@ -954,9 +1304,9 @@ impl App {
             if resp.hovered() {
                 let dy = ctx.input(|i| i.raw_scroll_delta.y);
                 if dy > 0.0 {
-                    self.size = match self.size { Size::Small => Size::Medium, _ => Size::Large };
+                    self.set_size(match self.cur_size() { Size::Small => Size::Medium, _ => Size::Large });
                 } else if dy < 0.0 {
-                    self.size = match self.size { Size::Large => Size::Medium, _ => Size::Small };
+                    self.set_size(match self.cur_size() { Size::Large => Size::Medium, _ => Size::Small });
                 }
             }
         } else if let Some(hp) = resp.hover_pos() {
@@ -991,20 +1341,29 @@ impl App {
             if let Some(p) = resp.interact_pointer_pos() {
                 self.pointer_down(to_img(p));
                 self.pointer_up();
+                if resp.double_clicked_by(PointerButton::Primary) {
+                    self.double_click(to_img(p));
+                }
             }
         }
+        self.hover = self.fake_hover.or(resp.hover_pos().map(to_img));
         if resp.hovered() || self.crop_edit.is_some() {
             let hp = resp.hover_pos().map(to_img);
-            let edge = if self.overlay.is_some() { hp.and_then(|p| self.crop_hit(p)) } else { None };
+            let edge = if self.overlay.is_some() && self.crop_draft.is_none() { hp.and_then(|p| self.crop_hit(p)) } else { None };
             let edges = self.crop_edit.as_ref().map(|c| c.edges).or(edge);
+            let handle = if self.tool == Tool::Select && self.crop_edit.is_none() { self.ann_edit.or(hp.and_then(|p| self.handle_hit(p))) } else { None };
+            let edges = if handle.is_some() { None } else { edges };
             let icon = match edges {
                 Some([true, true, true, true]) => CursorIcon::Grabbing,
                 Some([l, t, r, b]) if (l && t) || (r && b) => CursorIcon::ResizeNwSe,
                 Some([l, t, r, b]) if (r && t) || (l && b) => CursorIcon::ResizeNeSw,
                 Some([l, _, r, _]) if l || r => CursorIcon::ResizeHorizontal,
                 Some(_) => CursorIcon::ResizeVertical,
+                None if handle.is_some() => CursorIcon::Move,
+                None if self.crop_draft.is_some() => CursorIcon::Crosshair,
                 None => match self.tool {
                     Tool::Select if self.overlay.is_some() && hp.is_some_and(|p| self.st.crop.is_some_and(|c| c.contains(p))) => CursorIcon::Grab,
+                    Tool::Select if self.overlay.is_some() && !hp.is_some_and(|p| self.st.anns.iter().any(|a| a.bounds(self.font.as_ref()).contains(p))) => CursorIcon::Crosshair,
                     Tool::Select => CursorIcon::Default,
                     Tool::Text => CursorIcon::Text,
                     _ => CursorIcon::Crosshair,
@@ -1014,7 +1373,7 @@ impl App {
         }
 
         let s = scale;
-        if let Some(h) = self.hidden.and_then(|h| self.st.anns.get(h)) {
+        if let Some(h) = self.hidden.filter(|_| self.text.is_none()).and_then(|h| self.st.anns.get(h)) {
             preview(&painter, h, to_screen, s);
         }
         if let Some(d) = &self.draft {
@@ -1023,18 +1382,22 @@ impl App {
         if let Some(i) = self.selected {
             if let Some(a) = self.st.anns.get(i) {
                 let b = a.bounds(self.font.as_ref());
-                painter.rect_stroke(Rect::from_min_max(to_screen(b.min), to_screen(b.max)), 2.0, Stroke::new(1.5f32, Color32::from_rgb(80, 160, 255)));
+                let blue = Color32::from_rgb(80, 160, 255);
+                painter.rect_stroke(Rect::from_min_max(to_screen(b.min), to_screen(b.max)), 2.0, Stroke::new(1.5f32, blue));
+                for (p, ..) in self.ann_handles(i) {
+                    painter.circle(to_screen(p), 4.5, Color32::WHITE, Stroke::new(1.5f32, blue));
+                }
             }
         }
         if let Some(t) = &self.text {
             let font = FontId::new(t.font_px * s, FontFamily::Name(FONT_FAMILY.into()));
             let galley = painter.layout_no_wrap(t.text.clone(), font.clone(), t.color);
+            let caret = galley.pos_from_ccursor(egui::text::CCursor::new(t.text[..t.caret].chars().count()));
             let p = to_screen(t.pos);
             let h = font.size * 1.25;
             let frame = Rect::from_min_size(p, vec2(galley.size().x.max(h * 0.5), galley.size().y.max(h))).expand(4.0);
             painter.rect_stroke(frame, 2.0f32, Stroke::new(1.0f32, Color32::from_white_alpha(160)));
-            let caret_x = p.x + galley.rows.last().map_or(0.0, |r| r.rect.right());
-            let caret_y = p.y + galley.rows.last().map_or(0.0, |r| r.rect.top());
+            let (caret_x, caret_y) = (p.x + caret.min.x, p.y + caret.min.y);
             painter.galley(p, galley, t.color);
             painter.line_segment([pos2(caret_x + 1.0, caret_y), pos2(caret_x + 1.0, caret_y + h * 0.9)], Stroke::new(1.5f32, t.color));
         }
@@ -1048,8 +1411,9 @@ impl App {
             if let Some(m) = ov.monitor_at(hp).or(ov.monitor_at(ov.cursor)) {
                 let sm = Rect::from_min_max(to_screen(m.min), to_screen(m.max));
                 painter.rect_stroke(sm.shrink(1.0), 0.0f32, Stroke::new(2.0f32, Color32::from_rgb(80, 160, 255)));
-                let hint = "Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны  ·  Esc — выход";
-                let g = painter.layout_no_wrap(hint.into(), FontId::proportional(16.0), Color32::WHITE);
+                let last = if self.has_area { "  ·  L — прошлая область" } else { "" };
+                let hint = format!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  Esc — выход");
+                let g = painter.layout_no_wrap(hint, FontId::proportional(16.0), Color32::WHITE);
                 let r = Rect::from_center_size(sm.center(), g.size() + vec2(24.0, 16.0));
                 painter.rect_filled(r, 8.0f32, Color32::from_black_alpha(190));
                 painter.galley(r.min + vec2(12.0, 8.0), g, Color32::WHITE);
@@ -1086,6 +1450,66 @@ impl App {
                 Color32::WHITE,
             );
         }
+
+        // Лупа — пока выбирают область или тянут её край.
+        let resizing = self.crop_edit.as_ref().is_some_and(|c| c.edges != [true; 4]);
+        if self.overlay.is_some() && (self.crop_draft.is_some() || resizing || (self.tool == Tool::Crop && self.st.crop.is_none())) {
+            if let Some(ip) = self.hover {
+                self.magnifier(&ctx, ip, to_screen(ip));
+            }
+        }
+    }
+
+    /// Увеличенный кусок снимка у курсора, координаты и цвет точки.
+    fn magnifier(&self, ctx: &egui::Context, ip: Pos2, at: Pos2) {
+        let (Some(tex), Some(ov)) = (&self.tex, &self.overlay) else { return };
+        let isz = self.image_size();
+        let ip = ip.clamp(Pos2::ZERO, isz.to_pos2() - vec2(1.0, 1.0)).floor();
+        let (cells, cell) = (15.0f32, 9.0f32);
+        let side = cells * cell;
+        let size = vec2(side, side + 40.0);
+        let (origin, scale) = self.view;
+        let m = ov.monitor_at(ip).unwrap_or(Rect::from_min_size(Pos2::ZERO, isz));
+        let m = Rect::from_min_max(origin + m.min.to_vec2() * scale, origin + m.max.to_vec2() * scale);
+        // Справа снизу от курсора, у края экрана — с другой стороны.
+        let gap = 22.0;
+        let x = if at.x + gap + size.x > m.max.x { at.x - gap - size.x } else { at.x + gap };
+        let y = if at.y + gap + size.y > m.max.y { at.y - gap - size.y } else { at.y + gap };
+        let r = Rect::from_min_size(pos2(x, y), size);
+        let lens = Rect::from_min_size(r.min, Vec2::splat(side));
+
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("magnifier")));
+        p.rect_filled(r.expand(1.0), 4.0f32, Color32::from_gray(24));
+        let half = (cells - 1.0) / 2.0;
+        let src = Rect::from_min_size(ip - Vec2::splat(half), Vec2::splat(cells));
+        let vis = src.intersect(Rect::from_min_size(Pos2::ZERO, isz));
+        let dst = Rect::from_min_max(lens.min + (vis.min - src.min) * cell, lens.min + (vis.max - src.min) * cell);
+        let uv = Rect::from_min_max(pos2(vis.min.x / isz.x, vis.min.y / isz.y), pos2(vis.max.x / isz.x, vis.max.y / isz.y));
+        p.image(tex.id(), dst, uv, Color32::WHITE);
+        let mid = Rect::from_min_size(lens.min + Vec2::splat(half * cell), Vec2::splat(cell));
+        let line = Color32::from_rgba_unmultiplied(80, 160, 255, 90);
+        for b in [
+            Rect::from_min_max(pos2(lens.min.x, mid.min.y), pos2(mid.min.x, mid.max.y)),
+            Rect::from_min_max(pos2(mid.max.x, mid.min.y), pos2(lens.max.x, mid.max.y)),
+            Rect::from_min_max(pos2(mid.min.x, lens.min.y), pos2(mid.max.x, mid.min.y)),
+            Rect::from_min_max(pos2(mid.min.x, mid.max.y), pos2(mid.max.x, lens.max.y)),
+        ] {
+            p.rect_filled(b, 0.0f32, line);
+        }
+        p.rect_stroke(mid.expand(1.0), 0.0f32, Stroke::new(1.0f32, Color32::BLACK));
+        p.rect_stroke(mid, 0.0f32, Stroke::new(1.0f32, Color32::WHITE));
+        p.rect_stroke(r.expand(1.0), 4.0f32, Stroke::new(1.0f32, Color32::from_gray(110)));
+
+        let c = self.pixel(ip).unwrap_or(Color32::BLACK);
+        let font = FontId::proportional(12.0);
+        let sw = Rect::from_min_size(pos2(r.min.x + 6.0, lens.max.y + 6.0), Vec2::splat(12.0));
+        p.rect_filled(sw, 2.0f32, c);
+        p.rect_stroke(sw, 2.0f32, Stroke::new(1.0f32, Color32::from_gray(140)));
+        p.text(sw.right_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, hex(c), font.clone(), Color32::WHITE);
+        let key = p.text(pos2(r.max.x - 6.0, r.max.y - 11.0), Align2::RIGHT_CENTER, "K", font.clone(), Color32::from_gray(200));
+        let icon = Rect::from_center_size(key.left_center() - vec2(12.0, 0.0), Vec2::splat(12.0));
+        crate::toolicons::paint_action(&p, icon, crate::toolicons::Action::Pipette, Color32::from_gray(200));
+        p.text(pos2(r.min.x + 6.0, r.max.y - 11.0), Align2::LEFT_CENTER, format!("{}, {}", ip.x, ip.y), font, Color32::from_gray(170));
     }
 
     fn tool_button(&mut self, ui: &mut egui::Ui, t: Tool) {
@@ -1099,24 +1523,27 @@ impl App {
         for c in PALETTE {
             let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
             ui.painter().rect_filled(r, 4.0f32, c);
-            if self.color == c {
+            if self.cur_color() == c {
                 ui.painter().rect_stroke(r.expand(2.0), 5.0f32, Stroke::new(2.0f32, Color32::WHITE));
             }
             if resp.clicked() {
-                self.color = c;
+                self.set_color(c, false);
             }
         }
-        ui.color_edit_button_srgba(&mut self.color).on_hover_text("Свой цвет");
+        let mut own = self.cur_color();
+        if ui.color_edit_button_srgba(&mut own).on_hover_text("Свой цвет. K — взять цвет под курсором").changed() {
+            self.set_color(own, true);
+        }
         ui.separator();
         use crate::toolicons::{action_button, Action};
         ui.spacing_mut().item_spacing.x = 2.0;
         for (n, s, l) in [(0, Size::Small, "Тонкая"), (1, Size::Medium, "Средняя"), (2, Size::Large, "Толстая")] {
-            if action_button(ui, Action::Size(n), self.size == s, true, &format!("{l} линия, кегль текста — {} или колесо мыши", n + 1)) {
-                self.size = s;
+            if action_button(ui, Action::Size(n), self.cur_size() == s, true, &format!("{l} линия, кегль текста — {} или колесо мыши", n + 1)) {
+                self.set_size(s);
             }
         }
-        if action_button(ui, Action::Fill, self.fill, true, "Заливка фигур — F") {
-            self.fill = !self.fill;
+        if action_button(ui, Action::Fill, self.cur_fill(), true, "Заливка фигур — F") {
+            self.toggle_fill();
         }
         ui.separator();
         if action_button(ui, Action::Undo, false, !self.undo.is_empty(), "Отменить — Ctrl+Z") {
@@ -1129,7 +1556,11 @@ impl App {
         if action_button(ui, Action::Copy, false, true, "Копировать — Ctrl+C, Enter копирует и закрывает") {
             self.ui_copy(ctx, false);
         }
-        if action_button(ui, Action::Save, false, true, "Сохранить в «Изображения/Screenshots» — Ctrl+S") {
+        let to = match &self.opts.output {
+            Some(_) => "Сохранить — Ctrl+S".into(),
+            None => format!("Сохранить в {} — Ctrl+S", self.settings.folder().display()),
+        };
+        if action_button(ui, Action::Save, false, true, &to) {
             self.ui_quick_save(ctx);
         }
         if action_button(ui, Action::SaveAs, false, true, "Сохранить как… — Ctrl+Shift+S") {
@@ -1137,6 +1568,11 @@ impl App {
         }
         if action_button(ui, Action::Open, false, true, "Открыть картинку — Ctrl+O; Ctrl+V — вставить из буфера") {
             self.open_dialog();
+        }
+        if self.overlay.is_none() && action_button(ui, Action::Settings, false, true, "Настройки: папка, имя файла, горячие клавиши") {
+            if let Err(e) = settings::open_window() {
+                self.toast(format!("Не открываются настройки: {e}"));
+            }
         }
     }
 
@@ -1157,25 +1593,6 @@ impl App {
         let gap = 8.0;
         let size_of = |id: &str, def: Vec2| ctx.memory(|m| m.area_rect(egui::Id::new(id))).map_or(def, |r| r.size());
 
-        // Колонка инструментов: справа от выделения, иначе слева, иначе внутри.
-        let tsz = size_of("ov_tools", vec2(48.0, 420.0));
-        let mut tp = pos2(sc.max.x + gap, sc.min.y);
-        if tp.x + tsz.x > sm.max.x {
-            tp.x = if sc.min.x - gap - tsz.x >= sm.min.x { sc.min.x - gap - tsz.x } else { sc.max.x - gap - tsz.x };
-        }
-        tp.x = tp.x.clamp(sm.min.x, (sm.max.x - tsz.x).max(sm.min.x));
-        tp.y = tp.y.clamp(sm.min.y, (sm.max.y - tsz.y).max(sm.min.y));
-        egui::Area::new(egui::Id::new("ov_tools")).fixed_pos(tp).order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                ui.vertical(|ui| {
-                    for t in Tool::ALL {
-                        self.tool_button(ui, t);
-                    }
-                });
-            });
-        });
-
         // Строка стиля и действий: под выделением, иначе над ним, иначе внутри снизу.
         let max_w = sm.width();
         let ssz = size_of("ov_style", vec2(max_w.min(820.0), 40.0));
@@ -1185,6 +1602,49 @@ impl App {
         }
         sp.x = sp.x.clamp(sm.min.x, (sm.max.x - ssz.x).max(sm.min.x));
         sp.y = sp.y.clamp(sm.min.y, (sm.max.y - ssz.y).max(sm.min.y));
+        let style_r = Rect::from_min_size(sp, ssz);
+
+        // Колонка инструментов: справа от выделения, иначе слева, иначе внутри.
+        // Не заходит на строку стиля: если по высоте места мало, кнопки
+        // раскладываются в несколько столбцов.
+        let n = Tool::ALL.len();
+        let (cell, spacing) = (32.0, 2.0);
+        let pad = ctx.style().spacing.menu_margin.sum() + vec2(2.0, 2.0);
+        let col_w = |cols: usize| cols as f32 * (cell + spacing) - spacing + pad.x;
+        let col_h = |rows: usize| rows as f32 * (cell + spacing) - spacing + pad.y;
+        let place_x = |w: f32| {
+            let mut x = sc.max.x + gap;
+            if x + w > sm.max.x {
+                x = if sc.min.x - gap - w >= sm.min.x { sc.min.x - gap - w } else { sc.max.x - gap - w };
+            }
+            x.clamp(sm.min.x, (sm.max.x - w).max(sm.min.x))
+        };
+        let x1 = place_x(col_w(1));
+        let (lo, hi) = if x1 < style_r.max.x && x1 + col_w(1) > style_r.min.x {
+            if style_r.center().y > sc.center().y { (sm.min.y, style_r.min.y - gap) } else { (style_r.max.y + gap, sm.max.y) }
+        } else {
+            (sm.min.y, sm.max.y)
+        };
+        let fit_rows = (((hi - lo - pad.y + spacing) / (cell + spacing)).floor() as usize).clamp(1, n);
+        let cols = n.div_ceil(fit_rows);
+        let rows = n.div_ceil(cols);
+        let (tw, th) = (col_w(cols), col_h(rows));
+        let tp = pos2(place_x(tw), sc.min.y.clamp(lo, (hi - th).max(lo)));
+        egui::Area::new(egui::Id::new("ov_tools")).fixed_pos(tp).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(spacing, spacing);
+                ui.horizontal_top(|ui| {
+                    for chunk in Tool::ALL.chunks(rows) {
+                        ui.vertical(|ui| {
+                            for &t in chunk {
+                                self.tool_button(ui, t);
+                            }
+                        });
+                    }
+                });
+            });
+        });
+
         egui::Area::new(egui::Id::new("ov_style")).fixed_pos(sp).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(max_w - 20.0);
@@ -1273,8 +1733,8 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.toolbar(ctx);
-        if self.opts.fullscreen {
-            // ничего: полноэкранный режим задаётся при создании окна
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.remember();
         }
     }
 }
@@ -1286,6 +1746,10 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
         RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as isize),
         _ => None,
     }
+}
+
+fn hex(c: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
 
 fn snap_angle(a: Pos2, p: Pos2) -> Pos2 {

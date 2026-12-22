@@ -4,7 +4,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Фоновый режим (`pometka --tray`): значок в трее и клавиша Print Screen.
+//! Фоновый режим (`pometka --tray`): значок в трее и горячие клавиши (по умолчанию Print Screen).
 //!
 //! Клавиша перехватывается низкоуровневым хуком клавиатуры (WH_KEYBOARD_LL) и
 //! «съедается», поэтому Windows 11 не открывает «Ножницы», даже если в параметрах
@@ -21,18 +21,27 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU, VK_SNAPSHOT};
-use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::settings::{Hotkey, Settings};
 
 const CLASS: PCWSTR = w!("PometkaTrayWindow");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOT: u32 = WM_APP + 2;
+const WM_RELOAD: u32 = WM_APP + 3;
 const ID_SHOT: usize = 1;
 const ID_EXIT: usize = 2;
+const ID_LAST: usize = 3;
+const ID_SETTINGS: usize = 4;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Клавиши снимка и прошлой области: код клавиши | модификаторы << 8; 0 — не назначена.
+static KEYS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Код нажатой нашей клавиши | (номер в KEYS + 1) << 8, пока её не отпустят.
+static ARMED: AtomicU32 = AtomicU32::new(0);
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// Закрыть уже запущенный фоновый процесс (для установщика и удаления).
@@ -44,7 +53,33 @@ pub fn quit() {
     }
 }
 
-fn launch(delay: bool) {
+/// Окно настроек сохранило новые клавиши — перечитать их.
+pub fn reload() {
+    unsafe {
+        if let Ok(h) = FindWindowW(CLASS, None) {
+            let _ = PostMessageW(h, WM_RELOAD, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn pack(h: &Hotkey) -> u32 {
+    let vk = match h.key.as_str() {
+        "" => return 0,
+        "PrintScreen" => 0x2c,
+        "Insert" => 0x2d,
+        k if k.len() == 1 => k.as_bytes()[0] as u32, // A–Z и 0–9 совпадают с кодами клавиш
+        k => k[1..].parse::<u32>().map_or(0, |n| 0x6f + n), // F1 = 0x70
+    };
+    vk | (h.ctrl as u32) << 8 | (h.shift as u32) << 9 | (h.alt as u32) << 10
+}
+
+fn load_keys() {
+    let s = Settings::load();
+    KEYS[0].store(pack(&s.hotkey), Ordering::Relaxed);
+    KEYS[1].store(pack(&s.repeat), Ordering::Relaxed);
+}
+
+fn launch(delay: bool, last: bool) {
     let mut child = CHILD.lock().unwrap();
     // Повторное нажатие, пока окно снимка видно, закрывает его — аварийный выход,
     // если окно поверх всех мониторов перестало отвечать. Если окно уже спрятано
@@ -64,6 +99,9 @@ fn launch(delay: bool) {
         cmd.args(test_args.split_whitespace());
     } else if delay {
         cmd.args(["--delay", "0.2"]);
+    }
+    if last {
+        cmd.arg("--last");
     }
     *child = cmd.spawn().ok();
 }
@@ -102,20 +140,40 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = LoadIconW(m, PCWSTR(1 as _)).unwrap_or_default();
         }
     }
-    let tip: Vec<u16> = "Pometka — снимок по Print Screen".encode_utf16().collect();
+    let key = Settings::load().hotkey;
+    let tip = if key.is_set() { format!("Pometka — снимок: {}", key.label()) } else { "Pometka".into() };
+    let tip: Vec<u16> = tip.encode_utf16().collect();
     let n = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     nid
 }
 
+/// Наша ли это клавиша с нажатыми сейчас модификаторами: код | (номер в KEYS + 1) << 8, иначе 0.
+unsafe fn find_key(vk: u32) -> u32 {
+    if vk == 0 || !KEYS.iter().any(|k| k.load(Ordering::Relaxed) & 0xff == vk) {
+        return 0;
+    }
+    let down = |v: u16| GetAsyncKeyState(v as i32) < 0;
+    if down(VK_LWIN.0) || down(VK_RWIN.0) {
+        return 0;
+    }
+    let now = vk | (down(VK_CONTROL.0) as u32) << 8 | (down(VK_SHIFT.0) as u32) << 9 | (down(VK_MENU.0) as u32) << 10;
+    KEYS.iter().position(|k| k.load(Ordering::Relaxed) == now).map_or(0, |i| vk | (i as u32 + 1) << 8)
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        // Alt+PrtScn (снимок окна) не трогаем.
-        if k.vkCode == VK_SNAPSHOT.0 as u32 && GetAsyncKeyState(VK_MENU.0 as i32) >= 0 {
-            let msg = wp.0 as u32;
-            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                let _ = PostMessageW(HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut _), WM_SHOT, WPARAM(0), LPARAM(0));
+        let msg = wp.0 as u32;
+        let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        // Снимок — на отпускании; модификаторы могли отпустить раньше, поэтому
+        // сочетание запоминается на нажатии (а если его не было — проверяется сейчас).
+        let armed = ARMED.load(Ordering::Relaxed);
+        let hit = if armed != 0 && armed & 0xff == k.vkCode { armed } else { find_key(k.vkCode) };
+        if hit != 0 {
+            ARMED.store(if up { 0 } else { hit }, Ordering::Relaxed);
+            if up {
+                let _ = PostMessageW(HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut _), WM_SHOT, WPARAM((hit >> 8) as usize - 1), LPARAM(0));
             }
             return LRESULT(1);
         }
@@ -125,7 +183,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 
 unsafe fn show_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, ID_SHOT, w!("Снимок экрана\tPrint Screen"));
+    let s = Settings::load();
+    let item = |id: usize, text: &str, key: &Hotkey| {
+        let text = if key.is_set() { format!("{text}\t{}", key.label()) } else { text.to_string() };
+        let _ = AppendMenuW(menu, MF_STRING, id, &windows::core::HSTRING::from(text));
+    };
+    item(ID_SHOT, "Снимок экрана", &s.hotkey);
+    item(ID_LAST, "Снимок прошлой области", &s.repeat);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Настройки…"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Выход"));
     let mut pt = POINT::default();
@@ -138,12 +204,17 @@ unsafe fn show_menu(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SHOT => {
-            launch(false);
+            launch(false, wp.0 == 1);
+            LRESULT(0)
+        }
+        WM_RELOAD => {
+            load_keys();
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &icon_data(hwnd));
             LRESULT(0)
         }
         WM_TRAY => {
             match (lp.0 & 0xffff) as u32 {
-                WM_LBUTTONUP => launch(true),
+                WM_LBUTTONUP => launch(true, false),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 _ => {}
             }
@@ -151,7 +222,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COMMAND => {
             match wp.0 & 0xffff {
-                ID_SHOT => launch(true),
+                ID_SHOT => launch(true, false),
+                ID_LAST => launch(true, true),
+                ID_SETTINGS => {
+                    let _ = crate::settings::open_window();
+                }
                 ID_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -190,6 +265,7 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("Pometka"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, hinst, None)
             .map_err(|e| e.to_string())?;
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        load_keys();
         let _ = Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd));
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinst, 0).map_err(|e| e.to_string())?;
 

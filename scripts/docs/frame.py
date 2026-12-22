@@ -39,9 +39,20 @@ overlay = Image.open(os.path.join(RAW, "overlay.png"))
 editor = Image.open(os.path.join(RAW, "editor.png"))
 # Крупный план выделения: панели и пометки читаются без увеличения.
 detail = overlay.crop((0, 0, 2000, 1250))
-for name, img in [("overlay", overlay), ("detail", detail), ("editor", editor)]:
+# Новые функции: лупа, правка готовой пометки, окно настроек (в исходном размере).
+magnifier = Image.open(os.path.join(RAW, "magnifier.png")).crop((160, 420, 1760, 1420))
+edit = Image.open(os.path.join(RAW, "edit.png")).crop((80, 80, 1960, 1400))
+settings = Image.open(os.path.join(RAW, "settings.png"))
+for name, img, width in [
+    ("overlay", overlay, 1600),
+    ("detail", detail, 1600),
+    ("editor", editor, 1600),
+    ("magnifier", magnifier, 1600),
+    ("edit", edit, 1600),
+    ("settings", settings, settings.width),
+]:
     out = os.path.join(OUT, name + ".webp")
-    framed(img).save(out, "WEBP", quality=88, method=6)
+    framed(img, width=width).save(out, "WEBP", quality=88, method=6)
     print("  " + os.path.basename(out), os.path.getsize(out) // 1024, "КБ")
 
 
