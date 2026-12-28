@@ -5,6 +5,10 @@ on:
     branches: [mac-record]
   workflow_dispatch:
 
+concurrency:
+  group: mac-record
+  cancel-in-progress: true
+
 jobs:
   record:
     strategy:
@@ -26,6 +30,7 @@ jobs:
       - name: Запасная запись, без screencapture
         if: always()
         run: |
+          (sleep 7; pid=$(pgrep -f 'deps/pometka|out/pometka' | head -1); sample "$pid" 1 -file /tmp/s.txt >/dev/null 2>&1; grep -E 'Thread_|AVF|AVCapture|CMIO|TCC|SkyLight|mach_msg|dispatch_' /tmp/s.txt | head -60) &
           POMETKA_TEST_OWN=1 POMETKA_TEST_MOV=/tmp/c.mov cargo test --release really_records -- --ignored --nocapture
           swift scripts/macos/check-mov.swift /tmp/c.mov
       - name: Запасная запись с микрофоном

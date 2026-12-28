@@ -9,7 +9,8 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use core_graphics::display::CGDisplay;
@@ -98,6 +99,9 @@ pub struct Own {
     output: Id,
     pub began: Instant,
     stopped: Option<Instant>,
+    /// Запуск сеанса закончился: система может долго думать или ждать ответа на запрос.
+    ready: Arc<AtomicBool>,
+    recording: bool,
 }
 
 impl Own {
@@ -156,31 +160,57 @@ impl Own {
                 return Err("AVFoundation не может писать видео в файл".into());
             }
             let _: () = msg_send![session, addOutput: output];
-            let _: () = msg_send![session, startRunning];
-            let running: Bool = msg_send![session, isRunning];
-            let link: Id = msg_send![output, connectionWithMediaType: text("vide")];
+            // Запуск блокирует поток, а панель должна жить.
+            let ready = Arc::new(AtomicBool::new(false));
+            let (r, s) = (ready.clone(), session as usize);
+            std::thread::spawn(move || {
+                let _: () = msg_send![s as Id, startRunning];
+                r.store(true, Ordering::Release);
+            });
+            Ok(Own { session, output, began: Instant::now(), stopped: None, ready, recording: false })
+        }
+    }
+
+    /// Сеанс запущен — начать писать в файл.
+    fn begin(&mut self, path: &Path) -> Result<(), String> {
+        unsafe {
+            let running: Bool = msg_send![self.session, isRunning];
+            let link: Id = msg_send![self.output, connectionWithMediaType: text("vide")];
             if !running.as_bool() || link.is_null() {
-                let _: () = msg_send![session, stopRunning];
-                return Err("запись через AVFoundation не запускается".into());
+                return Err("запись не запускается".into());
             }
             let class = delegate_class().ok_or("нет класса для записи")?;
             let delegate: Id = msg_send![class, new];
             let url: Id = msg_send![class!(NSURL), fileURLWithPath: text(&path.to_string_lossy())];
-            let _: () = msg_send![output, startRecordingToOutputFileURL: url, recordingDelegate: delegate];
-            Ok(Own { session, output, began: Instant::now(), stopped: None })
+            let _: () = msg_send![self.output, startRecordingToOutputFileURL: url, recordingDelegate: delegate];
         }
+        self.recording = true;
+        self.began = Instant::now();
+        Ok(())
     }
 
     pub fn stop(&mut self) {
         if self.stopped.is_none() {
             self.stopped = Some(Instant::now());
-            unsafe {
-                let _: () = msg_send![self.output, stopRecording];
+            if self.recording {
+                unsafe {
+                    let _: () = msg_send![self.output, stopRecording];
+                }
             }
         }
     }
 
     pub fn finished(&mut self, path: &Path) -> Option<Result<(), String>> {
+        if !self.recording {
+            if self.stopped.is_some() {
+                return Some(Err("остановлено раньше, чем началась запись".into()));
+            }
+            if self.ready.load(Ordering::Acquire) {
+                return self.begin(path).err().map(Err);
+            }
+            let slow = self.began.elapsed() > Duration::from_secs(15);
+            return slow.then(|| Err("система не ответила за 15 секунд. Проверьте, что Pometka разрешена запись экрана".into()));
+        }
         let told = DONE.lock().ok().and_then(|mut d| d.take());
         let res = match told {
             Some(e) => e,

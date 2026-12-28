@@ -1090,6 +1090,7 @@ mod tests {
         let path = std::env::var_os("POMETKA_TEST_MOV").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("pometka-test.mov"));
         let _ = std::fs::remove_file(&path);
         let mic = std::env::var_os("POMETKA_TEST_MIC").is_some();
+        eprintln!("разрешение на запись экрана: {:?}", crate::macos::screen_access());
         let mut rec = engine::Rec::start([100, 100, 400, 300], &path, [false, mic]).unwrap();
         let t = Instant::now();
         let mut stop = false;
@@ -1097,7 +1098,7 @@ mod tests {
             if let Some(r) = rec.finished() {
                 break r;
             }
-            if !stop && t.elapsed() > Duration::from_secs(5) {
+            if !stop && t.elapsed() > Duration::from_secs(8) {
                 stop = true;
                 rec.stop();
             }
