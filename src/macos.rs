@@ -41,15 +41,21 @@ fn cursor_points() -> Option<(f64, f64)> {
     Some((p.x, p.y))
 }
 
-pub fn capture_desktop() -> Result<Desktop, String> {
+/// Разрешена ли запись экрана; если нет — система покажет свой запрос.
+pub fn screen_access() -> Result<(), String> {
     unsafe {
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess();
             return Err("Разрешите Pometka запись экрана: Системные настройки → Конфиденциальность и безопасность → \
-                        Запись экрана и системного аудио, затем запустите снимок снова."
+                        Запись экрана и системного аудио, затем попробуйте снова."
                 .into());
         }
     }
+    Ok(())
+}
+
+pub fn capture_desktop() -> Result<Desktop, String> {
+    screen_access()?;
     let ids = CGDisplay::active_displays().map_err(|e| format!("не удалось получить список дисплеев: {e}"))?;
     let cur = cursor_points();
     let display = ids

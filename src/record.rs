@@ -429,12 +429,12 @@ impl Outer {
             Err(e) => Some(Err(format!("{who}: {e}"))),
             // Код возврата при остановке бывает разным; главное — непустой файл.
             Ok(Some(_)) if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) => Some(Ok(())),
-            Ok(Some(_)) => {
+            Ok(Some(code)) => {
                 let mut s = String::new();
                 if let Some(e) = self.child.stderr.as_mut() {
                     let _ = e.read_to_string(&mut s);
                 }
-                Some(Err(format!("Видео не записалось ({who}). {}", s.lines().last().unwrap_or(""))))
+                Some(Err(format!("Видео не записалось. {who}: {code}\n{}", s.trim())))
             }
         }
     }
@@ -955,7 +955,7 @@ mod engine {
     pub const LIVE_SOUND: bool = false;
 
     pub fn check() -> Result<(), String> {
-        Ok(())
+        crate::macos::screen_access()
     }
 
     /// На Mac рамки пока нет.
@@ -970,20 +970,27 @@ mod engine {
     pub struct Rec {
         run: Outer,
         path: PathBuf,
+        mic: bool,
+        /// Когда попросили остановиться и послан ли после этого сигнал.
+        stopped: Option<(Instant, bool)>,
+        /// Когда программа вышла, не оставив файла.
+        gone: Option<Instant>,
     }
 
     impl Rec {
+        /// Предел времени отсчитывает сама Pometka: с ключом `-V` запись,
+        /// остановленная раньше срока, может пропасть.
         pub fn start([x, y, w, h]: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
             let child = Command::new("/usr/sbin/screencapture")
                 .args(on[1].then_some("-g"))
-                .args(["-v", "-C", "-x", &format!("-V{LIMIT}"), &format!("-R{x},{y},{w},{h}")])
+                .args(["-v", "-C", "-x", &format!("-R{x},{y},{w},{h}")])
                 .arg(path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("screencapture не запускается: {e}"))?;
-            Ok(Rec { run: Outer { child, began: Instant::now() }, path: path.into() })
+            Ok(Rec { run: Outer { child, began: Instant::now() }, path: path.into(), mic: on[1], stopped: None, gone: None })
         }
 
         /// Микрофон выбирается при запуске screencapture.
@@ -993,10 +1000,15 @@ mod engine {
             None
         }
 
-        /// Ctrl+C — обычный способ закончить запись у screencapture.
+        /// screencapture заканчивает запись по любой клавише.
         pub fn stop(&mut self) {
-            unsafe {
-                crate::macos::libc_kill(self.run.child.id() as i32, 2);
+            use std::io::Write;
+            if self.stopped.is_some() {
+                return;
+            }
+            self.stopped = Some((Instant::now(), false));
+            if let Some(i) = self.run.child.stdin.as_mut() {
+                let _ = i.write_all(b"\n").and_then(|_| i.flush());
             }
         }
 
@@ -1005,7 +1017,26 @@ mod engine {
         }
 
         pub fn finished(&mut self) -> Option<Result<(), String>> {
-            self.run.finished(&self.path, "screencapture")
+            if self.elapsed() >= Duration::from_secs(LIMIT as u64) {
+                self.stop();
+            }
+            let ended = matches!(self.run.child.try_wait(), Ok(Some(_)));
+            // Клавиша не помогла — Ctrl+C.
+            if let Some((t, false)) = self.stopped {
+                if !ended && t.elapsed() > Duration::from_secs(4) {
+                    self.stopped = Some((t, true));
+                    unsafe {
+                        crate::macos::libc_kill(self.run.child.id() as i32, 2);
+                    }
+                }
+            }
+            // Файл может появиться чуть позже выхода программы.
+            let empty = std::fs::metadata(&self.path).map_or(true, |m| m.len() == 0);
+            if ended && empty && self.gone.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(3) {
+                return None;
+            }
+            let res = self.run.finished(&self.path, "screencapture")?;
+            Some(res.map_err(|e| if self.mic { format!("{}\nПроверьте, что Pometka разрешён микрофон, или выключите его на панели.", e.trim()) } else { e.trim().into() }))
         }
     }
 
@@ -1023,6 +1054,35 @@ mod tests {
         assert_eq!(at(100.0, 100.0, 800.0, 400.0), pos2(500.0 - PANEL.x / 2.0, 510.0));
         assert_eq!(at(0.0, 600.0, 100.0, 470.0), pos2(0.0, 546.0));
         assert_eq!(at(0.0, 0.0, 1920.0, 1080.0), pos2(960.0 - PANEL.x / 2.0, 1026.0));
+    }
+
+    /// Настоящая запись экрана: запускается отдельно, на машине для проверок.
+    /// `POMETKA_TEST_MIC=1` — с микрофоном, `POMETKA_TEST_MOV` — куда записать.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "записывает экран"]
+    fn really_records() {
+        let path = std::env::var_os("POMETKA_TEST_MOV").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("pometka-test.mov"));
+        let _ = std::fs::remove_file(&path);
+        let mic = std::env::var_os("POMETKA_TEST_MIC").is_some();
+        let mut rec = engine::Rec::start([100, 100, 400, 300], &path, [false, mic]).unwrap();
+        let t = Instant::now();
+        let mut stop = false;
+        let res = loop {
+            if let Some(r) = rec.finished() {
+                break r;
+            }
+            if !stop && t.elapsed() > Duration::from_secs(5) {
+                stop = true;
+                rec.stop();
+            }
+            assert!(t.elapsed() < Duration::from_secs(40), "запись не останавливается");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        eprintln!("закончилось через {:?}: {res:?}", t.elapsed());
+        res.unwrap();
+        assert!(stop, "запись прервалась до остановки");
+        assert!(std::fs::metadata(&path).unwrap().len() > 1000);
     }
 
     #[cfg(windows)]
