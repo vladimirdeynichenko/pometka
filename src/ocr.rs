@@ -150,6 +150,10 @@ fn underscores(img: &RgbaImage) -> Vec<(Rect, Rect)> {
             if is_ink(x0 - 2, y) || is_ink(x + 1, y) || solid(x0 - 1) || solid(x) {
                 continue;
             }
+            // Края загибаются вверх — это дуга буквы «c» или «o».
+            if is_ink(x0 - 1, y - 1) || is_ink(x, y - 1) {
+                continue;
+            }
             // Верхний край черты: над ней фон, сама она заметна.
             if (ink - bg).abs() < 60 || is_ink(mid, y - 1) && (at(mid, y - 1) - bg).abs() > (ink - bg).abs() - 24 {
                 continue;
@@ -738,7 +742,7 @@ mod tests {
             underscores(&crate::model::pixmap_to_rgba(&pm, None)).len()
         };
         assert_eq!(count("API_KEY=abc a_b"), 2);
-        for t in ["xyz-98", "98 = 28", "12 — EFTL", "12 —", "xyz-98 = 28-12 — EFTL", "a = b", "28-12", "a — b", "E", "F", "T", "L", "EFTL"] {
+        for t in ["cocoon tcp 3608", "xyz-98", "98 = 28", "12 — EFTL", "12 —", "xyz-98 = 28-12 — EFTL", "a = b", "28-12", "a — b", "E", "F", "T", "L", "EFTL"] {
             assert_eq!(count(t), 0, "{t}");
         }
     }
