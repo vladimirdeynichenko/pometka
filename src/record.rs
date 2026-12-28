@@ -10,7 +10,7 @@
 //! Пишет отдельный процесс `pometka --recorder` с маленькой панелью: сначала выбор звука
 //! и кнопка «Начать», потом время, стоп и отмена.
 //! Windows — GDI и Media Foundation (H.264 в MP4), Linux на X11 — установленный ffmpeg,
-//! macOS — системная программа screencapture.
+//! macOS — системная программа screencapture, а если она отказала сразу — AVFoundation (macrec.rs).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,7 +21,6 @@ use crate::toolicons::{action_button, paint_action, Action};
 
 /// Предел длительности в секундах.
 pub const LIMIT: u32 = 60;
-#[cfg(not(target_os = "macos"))]
 const FPS: u32 = 30;
 const PANEL: egui::Vec2 = egui::vec2(372.0, 44.0);
 
@@ -429,12 +428,12 @@ impl Outer {
             Err(e) => Some(Err(format!("{who}: {e}"))),
             // Код возврата при остановке бывает разным; главное — непустой файл.
             Ok(Some(_)) if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) => Some(Ok(())),
-            Ok(Some(_)) => {
+            Ok(Some(code)) => {
                 let mut s = String::new();
                 if let Some(e) = self.child.stderr.as_mut() {
                     let _ = e.read_to_string(&mut s);
                 }
-                Some(Err(format!("Видео не записалось ({who}). {}", s.lines().last().unwrap_or(""))))
+                Some(Err(format!("Видео не записалось. {who}: {code}\n{}", s.trim())))
             }
         }
     }
@@ -955,7 +954,7 @@ mod engine {
     pub const LIVE_SOUND: bool = false;
 
     pub fn check() -> Result<(), String> {
-        Ok(())
+        crate::macos::screen_access()
     }
 
     /// На Mac рамки пока нет.
@@ -969,21 +968,34 @@ mod engine {
 
     pub struct Rec {
         run: Outer,
+        /// Запасная запись и ошибка screencapture, из-за которой она понадобилась.
+        own: Option<(crate::macrec::Own, String)>,
+        area: Area,
         path: PathBuf,
+        mic: bool,
+        /// Когда попросили остановиться и послан ли после этого сигнал.
+        stopped: Option<(Instant, bool)>,
+        /// Когда программа вышла, не оставив файла.
+        gone: Option<Instant>,
     }
 
     impl Rec {
-        pub fn start([x, y, w, h]: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
-            let child = Command::new("/usr/sbin/screencapture")
+        /// Предел времени отсчитывает сама Pometka: с ключом `-V` запись,
+        /// остановленная раньше срока, может пропасть.
+        pub fn start(area: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
+            let [x, y, w, h] = area;
+            // Проверка запасной записи: вместо screencapture программа, которая сразу выходит с ошибкой.
+            let tool = if std::env::var_os("POMETKA_TEST_OWN").is_some() { "/usr/bin/false" } else { "/usr/sbin/screencapture" };
+            let child = Command::new(tool)
                 .args(on[1].then_some("-g"))
-                .args(["-v", "-C", "-x", &format!("-V{LIMIT}"), &format!("-R{x},{y},{w},{h}")])
+                .args(["-v", "-C", "-x", &format!("-R{x},{y},{w},{h}")])
                 .arg(path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("screencapture не запускается: {e}"))?;
-            Ok(Rec { run: Outer { child, began: Instant::now() }, path: path.into() })
+            Ok(Rec { run: Outer { child, began: Instant::now() }, own: None, area, path: path.into(), mic: on[1], stopped: None, gone: None })
         }
 
         /// Микрофон выбирается при запуске screencapture.
@@ -993,19 +1005,63 @@ mod engine {
             None
         }
 
-        /// Ctrl+C — обычный способ закончить запись у screencapture.
+        /// screencapture заканчивает запись по любой клавише.
         pub fn stop(&mut self) {
-            unsafe {
-                crate::macos::libc_kill(self.run.child.id() as i32, 2);
+            use std::io::Write;
+            if self.stopped.is_some() {
+                return;
+            }
+            self.stopped = Some((Instant::now(), false));
+            if let Some((own, _)) = &mut self.own {
+                own.stop();
+                return;
+            }
+            if let Some(i) = self.run.child.stdin.as_mut() {
+                let _ = i.write_all(b"\n").and_then(|_| i.flush());
             }
         }
 
         pub fn elapsed(&self) -> Duration {
-            self.run.began.elapsed()
+            self.own.as_ref().map_or(self.run.began, |o| o.0.began).elapsed()
         }
 
         pub fn finished(&mut self) -> Option<Result<(), String>> {
-            self.run.finished(&self.path, "screencapture")
+            if self.elapsed() >= Duration::from_secs(LIMIT as u64) {
+                self.stop();
+            }
+            if let Some((own, first)) = &mut self.own {
+                return own.finished(&self.path).map(|r| r.map_err(|e| format!("{first}\nAVFoundation: {e}")));
+            }
+            let ended = matches!(self.run.child.try_wait(), Ok(Some(_)));
+            // Клавиша не помогла — Ctrl+C.
+            if let Some((t, false)) = self.stopped {
+                if !ended && t.elapsed() > Duration::from_secs(4) {
+                    self.stopped = Some((t, true));
+                    unsafe {
+                        crate::macos::libc_kill(self.run.child.id() as i32, 2);
+                    }
+                }
+            }
+            // Файл может появиться чуть позже выхода программы.
+            let empty = std::fs::metadata(&self.path).map_or(true, |m| m.len() == 0);
+            let wait = Duration::from_millis(if self.stopped.is_some() { 3000 } else { 500 });
+            if ended && empty && self.gone.get_or_insert_with(Instant::now).elapsed() < wait {
+                return None;
+            }
+            let mut res = self.run.finished(&self.path, "screencapture")?;
+            // Отказала, не дождавшись остановки: записать самим.
+            if let (Err(first), None) = (&res, self.stopped) {
+                let first = first.trim().to_string();
+                eprintln!("pometka: {first}\npometka: записываю через AVFoundation");
+                match crate::macrec::Own::start(self.area, &self.path, self.mic, FPS as i32) {
+                    Ok(own) => {
+                        self.own = Some((own, first));
+                        return None;
+                    }
+                    Err(e) => res = Err(format!("{first}\nAVFoundation: {e}")),
+                }
+            }
+            Some(res.map_err(|e| if self.mic { format!("{}\nПроверьте, что Pometka разрешён микрофон, или выключите его на панели.", e.trim()) } else { e.trim().into() }))
         }
     }
 
@@ -1023,6 +1079,36 @@ mod tests {
         assert_eq!(at(100.0, 100.0, 800.0, 400.0), pos2(500.0 - PANEL.x / 2.0, 510.0));
         assert_eq!(at(0.0, 600.0, 100.0, 470.0), pos2(0.0, 546.0));
         assert_eq!(at(0.0, 0.0, 1920.0, 1080.0), pos2(960.0 - PANEL.x / 2.0, 1026.0));
+    }
+
+    /// Настоящая запись экрана: запускается отдельно, на машине для проверок.
+    /// `POMETKA_TEST_MIC=1` — с микрофоном, `POMETKA_TEST_MOV` — куда записать.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "записывает экран"]
+    fn really_records() {
+        let path = std::env::var_os("POMETKA_TEST_MOV").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("pometka-test.mov"));
+        let _ = std::fs::remove_file(&path);
+        let mic = std::env::var_os("POMETKA_TEST_MIC").is_some();
+        eprintln!("разрешение на запись экрана: {:?}", crate::macos::screen_access());
+        let mut rec = engine::Rec::start([100, 100, 400, 300], &path, [false, mic]).unwrap();
+        let t = Instant::now();
+        let mut stop = false;
+        let res = loop {
+            if let Some(r) = rec.finished() {
+                break r;
+            }
+            if !stop && t.elapsed() > Duration::from_secs(8) {
+                stop = true;
+                rec.stop();
+            }
+            assert!(t.elapsed() < Duration::from_secs(40), "запись не останавливается");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        eprintln!("закончилось через {:?}: {res:?}", t.elapsed());
+        res.unwrap();
+        assert!(stop, "запись прервалась до остановки");
+        assert!(std::fs::metadata(&path).unwrap().len() > 1000);
     }
 
     #[cfg(windows)]
