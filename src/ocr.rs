@@ -18,6 +18,9 @@ use image::RgbaImage;
 pub struct Word {
     pub text: String,
     pub rect: Rect,
+    /// Система сама видит пробел перед словом. На Mac рамки слов стоят почти вплотную,
+    /// и по расстоянию между ними пробел не определить.
+    pub spaced: bool,
 }
 
 fn is_cyr(c: char) -> bool {
@@ -118,7 +121,7 @@ fn words(img: &RgbaImage) -> Result<Vec<Word>, String> {
         let inside = found.iter().any(|w| w.rect.shrink2(vec2(2.0, 0.0)).expand2(vec2(0.0, 3.0)).contains(c));
         let near = found.iter().any(|w| w.rect.expand2(vec2(place.height() * 0.5, 0.0)).intersects(place));
         if near && !inside {
-            found.push(Word { text: "_".into(), rect: place });
+            found.push(Word { text: "_".into(), rect: place, spaced: false });
         }
     }
     Ok(found)
@@ -253,6 +256,8 @@ fn gap(a: &Word, b: &Word, h: f32, space: Option<f32>) -> &'static str {
     let mark = a.text.ends_with(sign) || b.text.starts_with(sign);
     if g > h * 2.5 {
         "\t"
+    } else if b.spaced {
+        " "
     } else if g < h * 0.2 || a.text == "_" || b.text == "_" || (mark && space.is_some_and(|s| g < s * 0.62)) {
         ""
     } else {
@@ -484,7 +489,7 @@ mod engine {
             for line in engine.RecognizeAsync(&bmp)?.get()?.Lines()? {
                 for w in line.Words()? {
                     let r = w.BoundingRect()?;
-                    out.push(Word { text: w.Text()?.to_string_lossy(), rect: Rect::from_min_size(pos2(r.X, r.Y), vec2(r.Width, r.Height)) });
+                    out.push(Word { text: w.Text()?.to_string_lossy(), rect: Rect::from_min_size(pos2(r.X, r.Y), vec2(r.Width, r.Height)), spaced: false });
                 }
             }
             Ok(out)
@@ -552,7 +557,7 @@ mod engine {
                 if c.len() < 12 || c[0] != "5" || n(10)? < 25.0 {
                     return None;
                 }
-                Some(Word { text: c[11].to_string(), rect: Rect::from_min_size(pos2(n(6)?, n(7)?), vec2(n(8)?, n(9)?)) })
+                Some(Word { text: c[11].to_string(), rect: Rect::from_min_size(pos2(n(6)?, n(7)?), vec2(n(8)?, n(9)?)), spaced: false })
             })
             .collect()
     }
@@ -699,7 +704,7 @@ mod engine {
                     // Vision считает от левого нижнего угла в долях картинки.
                     let (Origin(o), Size(s)) = (b.origin, b.size);
                     let rect = Rect::from_min_size(pos2((o.0 * w) as f32, ((1.0 - o.1 - s.1) * h) as f32), vec2((s.0 * w) as f32, (s.1 * h) as f32));
-                    out.push(Word { text: part.to_string(), rect });
+                    out.push(Word { text: part.to_string(), rect, spaced: at > 0 });
                 }
                 at += len + 1;
             }
@@ -721,7 +726,7 @@ mod tests {
     use super::*;
 
     fn w(text: &str, x: f32, y: f32, width: f32) -> Word {
-        Word { text: text.into(), rect: Rect::from_min_size(pos2(x, y), vec2(width, 20.0)) }
+        Word { text: text.into(), rect: Rect::from_min_size(pos2(x, y), vec2(width, 20.0)), spaced: false }
     }
 
     #[test]
@@ -729,6 +734,9 @@ mod tests {
         let v = vec![w("мир", 60.0, 1.0, 30.0), w("Привет", 0.0, 0.0, 52.0), w("!", 94.0, 0.0, 3.0), w("Цена", 0.0, 30.0, 40.0), w("100", 200.0, 30.0, 30.0), w("Итог", 0.0, 120.0, 40.0)];
         assert_eq!(layout(&rows(v)), "Привет мир!\nЦена\t100\n\nИтог");
         assert_eq!(layout(&rows(Vec::new())), "");
+        // Mac: рамки вплотную, но пробел известен.
+        let v = vec![w("Hello", 0.0, 0.0, 50.0), Word { spaced: true, ..w("world", 51.0, 0.0, 50.0) }];
+        assert_eq!(layout(&rows(v)), "Hello world");
     }
 
     #[test]
@@ -799,9 +807,9 @@ mod tests {
         crate::model::draw_text(&mut pm, &font, pos2(20.0, 20.0), "Hello world 2026\nmail test@example.com", 32.0, eframe::egui::Color32::BLACK);
         let img = crate::model::pixmap_to_rgba(&pm, None);
         let text = read_text(&img).unwrap();
-        assert!(text.contains("Hello world 2026"), "{text}");
+        assert!(text.contains("Hello world 2026"), "{text}\n{:?}", words(&img));
         let r = find_private(&img).unwrap();
-        assert_eq!(r.len(), 1, "{text}");
-        assert!(r[0].min.x > 60.0 && r[0].max.x < 500.0 && r[0].min.y > 50.0, "{r:?}");
+        assert_eq!(r.len(), 1, "{text}\n{:?}", words(&img));
+        assert!(r[0].min.x > 60.0 && r[0].max.x < 500.0 && r[0].min.y > 50.0, "{r:?}\n{:?}", words(&img));
     }
 }
