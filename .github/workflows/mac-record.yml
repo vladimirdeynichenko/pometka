@@ -2,11 +2,12 @@ name: Запись видео на Mac
 
 on:
   push:
-    branches: [mac-record]
+    branches: [main, mac-record]
+  pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: mac-record
+  group: mac-record-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -14,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-latest]
+        # Машины с чипом Apple GitHub часто не выдаёт, поэтому на них — только в ветке и вручную.
+        os: ${{ fromJSON((github.ref == 'refs/heads/mac-record' || github.event_name == 'workflow_dispatch') && '["macos-15-intel","macos-latest"]' || '["macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -46,7 +48,10 @@ jobs:
         run: |
           MIC=1 POMETKA_TEST_OWN=1 python3 scripts/macos/check-app.py target/release/pometka /tmp/d.mov
           swift scripts/macos/check-mov.swift /tmp/d.mov
-      - name: Как ведёт себя screencapture
-        if: always()
-        timeout-minutes: 4
-        run: sw_vers; uname -m; python3 scripts/macos/probe-record.py
+      - name: Образ диска для выпуска
+        run: |
+          bash scripts/macos/bundle.sh
+          lipo dist/Pometka.app/Contents/MacOS/pometka -verify_arch arm64 x86_64
+          codesign --verify --deep --strict dist/Pometka.app
+          python3 scripts/macos/check-app.py dist/Pometka.app/Contents/MacOS/pometka /tmp/e.mov
+          swift scripts/macos/check-mov.swift /tmp/e.mov

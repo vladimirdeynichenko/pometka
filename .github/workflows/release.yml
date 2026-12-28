@@ -27,7 +27,8 @@ jobs:
           path: dist/*.exe
 
   macos:
-    runs-on: macos-latest
+    # Собирает программу для обоих чипов; машины с Intel GitHub выдаёт быстрее.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
