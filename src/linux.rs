@@ -83,41 +83,181 @@ fn capture_x11() -> Result<Desktop, String> {
     Ok(Desktop { image, origin: (0, 0), monitors, cursor, overlay: true })
 }
 
-/// Wayland: снимок через xdg-desktop-portal. Сначала без диалога (весь экран,
-/// дальше своё окно выделения, как на X11); если портал отказал — системный
-/// диалог выбора области и сразу редактор. `POMETKA_PORTAL_DIALOG=1` — сразу диалог.
+/// Wayland: снимок через xdg-desktop-portal без диалога (весь экран, дальше своё окно
+/// выделения, как на X11). Портал отказал дважды — окно с причиной и выбором, что делать.
+/// `POMETKA_PORTAL_DIALOG=1` — сразу системный выбор области и редактор.
 fn capture_portal() -> Result<Desktop, String> {
-    if std::env::var_os("POMETKA_PORTAL_DIALOG").is_none() {
-        match portal_shot(false) {
-            Ok(image) => {
-                let (w, h) = image.dimensions();
-                return Ok(Desktop {
-                    image,
-                    origin: (0, 0),
-                    monitors: vec![[0, 0, w as i32, h as i32]],
-                    cursor: (w as i32 / 2, h as i32 / 2),
-                    overlay: true,
-                });
-            }
-            Err(e) => eprintln!("pometka: снимок без диалога не удался ({e}), открываю системный диалог"),
-        }
+    let dialog = std::env::var_os("POMETKA_PORTAL_DIALOG").is_some();
+    let mut shot = portal_shot(dialog);
+    if !dialog && matches!(shot, Err(Refusal::Failed(_))) {
+        // Отказ бывает разовым: например, предыдущий снимок ещё не закончен.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        shot = portal_shot(false);
     }
-    let image = portal_shot(true)?;
+    let image = match shot {
+        Ok(image) => image,
+        // Выбор области закрыли — снимок не нужен.
+        Err(Refusal::Cancelled) if dialog => std::process::exit(0),
+        Err(e) if dialog => return Err(format!("снимок через xdg-desktop-portal не удался: {}", e.text())),
+        Err(e) => {
+            eprintln!("pometka: снимок без диалога не удался: {}", e.text());
+            refusal_window(e.text())
+        }
+    };
     let (w, h) = image.dimensions();
-    Ok(Desktop { image, origin: (0, 0), monitors: vec![[0, 0, w as i32, h as i32]], cursor: (w as i32 / 2, h as i32 / 2), overlay: false })
+    Ok(Desktop { image, origin: (0, 0), monitors: vec![[0, 0, w as i32, h as i32]], cursor: (w as i32 / 2, h as i32 / 2), overlay: !dialog })
 }
 
-fn portal_shot(interactive: bool) -> Result<image::RgbaImage, String> {
+enum Refusal {
+    /// Пользователь или система ответили «нет».
+    Cancelled,
+    Failed(String),
+}
+
+impl Refusal {
+    fn text(&self) -> &str {
+        match self {
+            Refusal::Cancelled => "доступ к снимку экрана отклонён",
+            Refusal::Failed(e) => e,
+        }
+    }
+}
+
+fn portal_shot(interactive: bool) -> Result<RgbaImage, Refusal> {
+    use ashpd::desktop::ResponseError;
     let uri = pollster::block_on(async {
         let req = ashpd::desktop::screenshot::Screenshot::request().interactive(interactive).modal(interactive).send().await?;
         req.response().map(|r| r.uri().clone())
     })
-    .map_err(|e| format!("снимок через xdg-desktop-portal не удался: {e}"))?;
-    let path = uri.to_file_path().map_err(|_| format!("портал вернул не файл: {uri}"))?;
-    let image = image::open(&path).map_err(|e| format!("не открывается снимок {}: {e}", path.display()))?.to_rgba8();
+    .map_err(|e| match e {
+        ashpd::Error::Response(ResponseError::Cancelled) => Refusal::Cancelled,
+        ashpd::Error::Response(ResponseError::Other) => Refusal::Failed("система отказала без объяснения".into()),
+        ashpd::Error::PortalNotFound(_) => Refusal::Failed("не найден xdg-desktop-portal для вашего рабочего стола".into()),
+        e => {
+            let e = e.to_string();
+            Refusal::Failed(if e.contains("ServiceUnknown") { "не установлен xdg-desktop-portal".into() } else { e })
+        }
+    })?;
+    let path = uri.to_file_path().map_err(|_| Refusal::Failed(format!("портал вернул не файл: {uri}")))?;
+    let image = image::open(&path).map_err(|e| Refusal::Failed(format!("не открывается снимок {}: {e}", path.display())))?.to_rgba8();
     // Портал кладёт файл в «Изображения»; снимок уже в памяти — убрать за собой.
     let _ = std::fs::remove_file(&path);
     Ok(image)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Close,
+    /// Забыть прежний ответ системы о снимках и спросить снова.
+    Ask,
+    /// Системный выбор области.
+    Dialog,
+}
+
+/// Объяснить, почему нет снимка, и продолжить так, как выберут: программа запускается заново.
+fn refusal_window(why: &str) -> ! {
+    use eframe::egui::{self, Key, RichText, ViewportCommand};
+    use std::os::unix::process::CommandExt;
+    let next = std::rc::Rc::new(std::cell::Cell::new(Next::Close));
+    let (out, why) = (next.clone(), why.to_string());
+    let vp = egui::ViewportBuilder::default()
+        .with_title("Pometka")
+        .with_app_id("pometka")
+        .with_icon(std::sync::Arc::new(egui::IconData { rgba: crate::icon::render(64), width: 64, height: 64 }))
+        .with_inner_size([500.0, 190.0])
+        .with_resizable(false);
+    // Проверка без мыши: какую кнопку «нажать».
+    let test = std::env::var("POMETKA_REFUSAL_TEST").ok();
+    let mut frames = 0;
+    let res = eframe::run_simple_native("Pometka refusal", eframe::NativeOptions { viewport: vp, ..Default::default() }, move |ctx, _| {
+        frames += 1;
+        let mut pick = ctx.input(|i| i.key_pressed(Key::Escape)).then_some(Next::Close);
+        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0)).show(ctx, |ui| {
+            ui.label(RichText::new("Система не разрешила снимок экрана").size(18.0).strong());
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(format!("Причина: {why}")).color(egui::Color32::from_rgb(0xff, 0xb0, 0x40))).truncate()).on_hover_text(&why);
+            ui.add_space(6.0);
+            ui.label(RichText::new("Можно спросить разрешение ещё раз: система покажет запрос, в нём нужно разрешить снимки. Или выбрать область средствами системы — снимок откроется в Pometka.").size(14.0));
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                    for (text, n) in [("Спросить разрешение", Next::Ask), ("Выбрать область системой", Next::Dialog), ("Закрыть", Next::Close)] {
+                        if ui.button(text).clicked() {
+                            pick = Some(n);
+                        }
+                    }
+                });
+            });
+        });
+        if let (Some(t), 40) = (&test, frames) {
+            pick = Some(match t.as_str() {
+                "ask" => Next::Ask,
+                "dialog" => Next::Dialog,
+                _ => Next::Close,
+            });
+        }
+        if let Some(n) = pick {
+            out.set(n);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if test.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    });
+    if let Err(e) = res {
+        crate::fail(&format!("не удалось открыть окно: {e}"));
+    }
+    let next = next.get();
+    if next == Next::Close {
+        std::process::exit(0);
+    }
+    if next == Next::Ask {
+        if let Err(e) = forget_answer() {
+            eprintln!("pometka: прежний ответ системы не сброшен: {e}");
+        }
+    }
+    // Окно должно исчезнуть с экрана до снимка.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let exe = std::env::current_exe().unwrap_or_else(|_| "pometka".into());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1)).env_remove("POMETKA_REFUSAL_TEST");
+    if next == Next::Dialog {
+        cmd.env("POMETKA_PORTAL_DIALOG", "1");
+    }
+    crate::fail(&format!("не удалось продолжить: {}", cmd.exec()))
+}
+
+/// Удалить сохранённый ответ портала о снимках — только свой: записанный на Pometka
+/// или без имени программы (так система помечает запуск не из меню).
+fn forget_answer() -> Result<(), String> {
+    use ashpd::zbus;
+    type Answers = std::collections::HashMap<String, Vec<String>>;
+    const NAME: &str = "org.freedesktop.impl.portal.PermissionStore";
+    pollster::block_on(async {
+        let conn = zbus::Connection::session().await?;
+        let store = zbus::Proxy::new(&conn, NAME, "/org/freedesktop/impl/portal/PermissionStore", NAME).await?;
+        let (apps, _): (Answers, zbus::zvariant::OwnedValue) = store.call("Lookup", &("screenshot", "screenshot")).await?;
+        for app in apps.keys().filter(|a| a.is_empty() || a.to_lowercase().contains("pometka")) {
+            store.call::<_, _, ()>("DeletePermission", &("screenshot", "screenshot", app)).await?;
+        }
+        Ok(())
+    })
+    .map_err(|e: zbus::Error| e.to_string())
+}
+
+/// Уведомление рабочего стола.
+fn notify(title: &str, text: &str) {
+    use ashpd::zbus;
+    const NAME: &str = "org.freedesktop.Notifications";
+    let res = pollster::block_on(async {
+        let conn = zbus::Connection::session().await?;
+        let hints: std::collections::HashMap<&str, zbus::zvariant::Value> = Default::default();
+        let args = ("Pometka", 0u32, "pometka", title, text, Vec::<&str>::new(), hints, 15_000i32);
+        conn.call_method(Some(NAME), "/org/freedesktop/Notifications", Some(NAME), "Notify", &args).await
+    });
+    if let Err(e) = res {
+        eprintln!("pometka: уведомление не показано: {e}");
+    }
 }
 
 /// Запустить `pometka --hold-clipboard` и передать ему картинку через stdin
@@ -237,6 +377,37 @@ fn x_key(h: &crate::settings::Hotkey) -> Option<(u32, ModMask)> {
     Some((sym, m))
 }
 
+/// Занять клавиши. Если какую-то держит система или другая программа, сказать об этом
+/// и пробовать дальше: клавиша заработает, как только её освободят.
+fn hold_keys(conn: &x11rb::rust_connection::RustConnection, root: u32, mut want: Vec<(u8, ModMask, String)>) {
+    // С учётом Num Lock и Caps Lock; другие сочетания остаются системе.
+    let locks = [ModMask::default(), ModMask::M2, ModMask::LOCK, ModMask::M2 | ModMask::LOCK];
+    for attempt in 0.. {
+        want.retain(|&(code, mods, _)| {
+            let taken = locks.iter().filter(|m| {
+                let got = conn.grab_key(true, root, mods | **m, code, GrabMode::ASYNC, GrabMode::ASYNC).map(|c| c.check());
+                !matches!(got, Ok(Ok(())))
+            });
+            taken.count() > 0
+        });
+        if want.is_empty() {
+            return;
+        }
+        // Сразу после входа или перезапуска клавишу ещё может отпускать прежний владелец.
+        if attempt == 2 {
+            let mut names: Vec<&str> = want.iter().map(|w| w.2.as_str()).collect();
+            names.dedup();
+            let names = names.join(", ");
+            eprintln!("pometka: клавиши заняты другой программой: {names}");
+            notify(
+                &format!("Клавиша занята: {names}"),
+                "Её держит система или другая программа, поэтому вместо Pometka откроется она. Освободите клавишу в настройках клавиатуры системы — Pometka подхватит её сама. Или выберите другую в настройках Pometka.",
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(if attempt < 3 { 2 } else { 10 }));
+    }
+}
+
 /// `pometka --tray`: фоновый процесс, перехватывающий Print Screen (только X11).
 pub fn run() -> Result<(), String> {
     if is_wayland() {
@@ -257,6 +428,7 @@ pub fn run() -> Result<(), String> {
     let set = crate::settings::Settings::load();
     // (код клавиши, модификаторы, аргумент запуска)
     let mut keys: Vec<(u8, ModMask, &str)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for (h, arg) in [(&set.hotkey, ""), (&set.repeat, "--last"), (&set.text, "--text"), (&set.record, "--record")] {
         let Some((sym, mods)) = x_key(h) else { continue };
         let n = keys.len();
@@ -264,20 +436,19 @@ pub fn run() -> Result<(), String> {
         if keys.len() == n {
             eprintln!("pometka: на клавиатуре нет клавиши {}", h.label());
         }
+        names.resize(keys.len(), h.label());
     }
     if keys.is_empty() {
         return Err("горячие клавиши не назначены или их нет на клавиатуре".into());
-    }
-    // С учётом Num Lock и Caps Lock; другие сочетания остаются системе.
-    for &(code, mods, _) in &keys {
-        for m in [ModMask::default(), ModMask::M2, ModMask::LOCK, ModMask::M2 | ModMask::LOCK] {
-            conn.grab_key(true, root, mods | m, code, GrabMode::ASYNC, GrabMode::ASYNC).map_err(|e| e.to_string())?;
-        }
     }
     conn.change_window_attributes(root, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS))
         .map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())?;
     let _ = std::fs::write(pid_file(), std::process::id().to_string());
+    let conn = std::sync::Arc::new(conn);
+    let want: Vec<_> = keys.iter().zip(names).map(|(k, n)| (k.0, k.1, n)).collect();
+    let c = conn.clone();
+    std::thread::spawn(move || hold_keys(&c, root, want));
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut children: Vec<std::process::Child> = Vec::new();

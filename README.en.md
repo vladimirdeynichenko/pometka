@@ -147,9 +147,12 @@ Download `pometka-<version>-linux-x86_64.tar.gz`, extract it and run `./install.
 Pometka is installed into `~/.local` for the current user; to remove it, run `./install.sh --uninstall`.
 
 - **X11** works like Windows: the selection covers all monitors and a background process handles Print Screen (it is added to autostart).
+  If another program holds the key, Pometka shows a notification and takes the key once it is free.
 - **Wayland** does not let applications read the screen directly: Pometka gets the screen image from the
   system portal without extra dialogs and lets you select the area in its own window, as on X11. Selection
-  works within the display the window opens on. If the portal refuses, the system area picker opens instead.
+  works within the display the window opens on. If the system refuses, Pometka shows the reason
+  and offers to ask for permission again or to use the system area picker.
+  To always use the system picker, start it with `POMETKA_PORTAL_DIALOG=1`.
   Bind the Print Screen key to the `pometka` command in your keyboard settings. On GNOME, first free the key
   from the built-in screenshot tool, or it will open before Pometka:
   `gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"`.

@@ -2,7 +2,7 @@
 ; Сборка: installer\build.ps1  (или ISCC /DAppVersion=0.1.0 installer\pometka.iss)
 
 #ifndef AppVersion
-  #define AppVersion "0.6.0"
+  #define AppVersion "0.6.1"
 #endif
 #define AppName "Pometka"
 #define AppExe "pometka.exe"
