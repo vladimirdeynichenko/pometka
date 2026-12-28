@@ -23,6 +23,16 @@ jobs:
         run: |
           POMETKA_TEST_MOV=/tmp/a.mov cargo test --release really_records -- --ignored --nocapture
           swift scripts/macos/check-mov.swift /tmp/a.mov
+      - name: Запасная запись, без screencapture
+        if: always()
+        run: |
+          POMETKA_TEST_OWN=1 POMETKA_TEST_MOV=/tmp/c.mov cargo test --release really_records -- --ignored --nocapture
+          swift scripts/macos/check-mov.swift /tmp/c.mov
+      - name: Запасная запись с микрофоном
+        if: always()
+        run: |
+          POMETKA_TEST_OWN=1 POMETKA_TEST_MIC=1 POMETKA_TEST_MOV=/tmp/d.mov cargo test --release really_records -- --ignored --nocapture
+          swift scripts/macos/check-mov.swift /tmp/d.mov
       - name: Запись с микрофоном
         if: always()
         run: |

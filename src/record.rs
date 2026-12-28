@@ -10,7 +10,7 @@
 //! Пишет отдельный процесс `pometka --recorder` с маленькой панелью: сначала выбор звука
 //! и кнопка «Начать», потом время, стоп и отмена.
 //! Windows — GDI и Media Foundation (H.264 в MP4), Linux на X11 — установленный ffmpeg,
-//! macOS — системная программа screencapture.
+//! macOS — системная программа screencapture, а если она отказала сразу — AVFoundation (macrec.rs).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,7 +21,6 @@ use crate::toolicons::{action_button, paint_action, Action};
 
 /// Предел длительности в секундах.
 pub const LIMIT: u32 = 60;
-#[cfg(not(target_os = "macos"))]
 const FPS: u32 = 30;
 const PANEL: egui::Vec2 = egui::vec2(372.0, 44.0);
 
@@ -969,6 +968,9 @@ mod engine {
 
     pub struct Rec {
         run: Outer,
+        /// Запасная запись и ошибка screencapture, из-за которой она понадобилась.
+        own: Option<(crate::macrec::Own, String)>,
+        area: Area,
         path: PathBuf,
         mic: bool,
         /// Когда попросили остановиться и послан ли после этого сигнал.
@@ -980,8 +982,11 @@ mod engine {
     impl Rec {
         /// Предел времени отсчитывает сама Pometka: с ключом `-V` запись,
         /// остановленная раньше срока, может пропасть.
-        pub fn start([x, y, w, h]: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
-            let child = Command::new("/usr/sbin/screencapture")
+        pub fn start(area: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
+            let [x, y, w, h] = area;
+            // Проверка запасной записи: вместо screencapture программа, которая сразу выходит с ошибкой.
+            let tool = if std::env::var_os("POMETKA_TEST_OWN").is_some() { "/usr/bin/false" } else { "/usr/sbin/screencapture" };
+            let child = Command::new(tool)
                 .args(on[1].then_some("-g"))
                 .args(["-v", "-C", "-x", &format!("-R{x},{y},{w},{h}")])
                 .arg(path)
@@ -990,7 +995,7 @@ mod engine {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("screencapture не запускается: {e}"))?;
-            Ok(Rec { run: Outer { child, began: Instant::now() }, path: path.into(), mic: on[1], stopped: None, gone: None })
+            Ok(Rec { run: Outer { child, began: Instant::now() }, own: None, area, path: path.into(), mic: on[1], stopped: None, gone: None })
         }
 
         /// Микрофон выбирается при запуске screencapture.
@@ -1007,18 +1012,25 @@ mod engine {
                 return;
             }
             self.stopped = Some((Instant::now(), false));
+            if let Some((own, _)) = &mut self.own {
+                own.stop();
+                return;
+            }
             if let Some(i) = self.run.child.stdin.as_mut() {
                 let _ = i.write_all(b"\n").and_then(|_| i.flush());
             }
         }
 
         pub fn elapsed(&self) -> Duration {
-            self.run.began.elapsed()
+            self.own.as_ref().map_or(self.run.began, |o| o.0.began).elapsed()
         }
 
         pub fn finished(&mut self) -> Option<Result<(), String>> {
             if self.elapsed() >= Duration::from_secs(LIMIT as u64) {
                 self.stop();
+            }
+            if let Some((own, first)) = &mut self.own {
+                return own.finished(&self.path).map(|r| r.map_err(|e| format!("{first}\nAVFoundation: {e}")));
             }
             let ended = matches!(self.run.child.try_wait(), Ok(Some(_)));
             // Клавиша не помогла — Ctrl+C.
@@ -1032,10 +1044,23 @@ mod engine {
             }
             // Файл может появиться чуть позже выхода программы.
             let empty = std::fs::metadata(&self.path).map_or(true, |m| m.len() == 0);
-            if ended && empty && self.gone.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(3) {
+            let wait = Duration::from_millis(if self.stopped.is_some() { 3000 } else { 500 });
+            if ended && empty && self.gone.get_or_insert_with(Instant::now).elapsed() < wait {
                 return None;
             }
-            let res = self.run.finished(&self.path, "screencapture")?;
+            let mut res = self.run.finished(&self.path, "screencapture")?;
+            // Отказала, не дождавшись остановки: записать самим.
+            if let (Err(first), None) = (&res, self.stopped) {
+                let first = first.trim().to_string();
+                eprintln!("pometka: {first}\npometka: записываю через AVFoundation");
+                match crate::macrec::Own::start(self.area, &self.path, self.mic, FPS as i32) {
+                    Ok(own) => {
+                        self.own = Some((own, first));
+                        return None;
+                    }
+                    Err(e) => res = Err(format!("{first}\nAVFoundation: {e}")),
+                }
+            }
             Some(res.map_err(|e| if self.mic { format!("{}\nПроверьте, что Pometka разрешён микрофон, или выключите его на панели.", e.trim()) } else { e.trim().into() }))
         }
     }

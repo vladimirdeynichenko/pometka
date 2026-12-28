@@ -15,6 +15,8 @@ mod icon;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macrec;
 mod model;
 mod ocr;
 mod record;
