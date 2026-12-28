@@ -16,8 +16,11 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod model;
+mod ocr;
+mod record;
 mod script;
 mod settings;
+mod sound;
 mod toolicons;
 #[cfg(windows)]
 mod tray;
@@ -38,7 +41,11 @@ Pometka — снимки экрана с выделением области и 
   -o, --output-filename ШАБЛОН  имя для Ctrl+S (strftime), по умолчанию
                              pometka-%Y-%m-%d_%H-%M-%S.png в «Изображения/Screenshots»
       --last                 снимок с уже выделенной прошлой областью
-      --settings             окно настроек: папка, имя файла, горячие клавиши
+      --text                 выделить область и скопировать из неё текст и QR-коды;
+                             вместе с -f — распознать картинку из файла
+      --record               выделить область и записать её на видео (до 60 секунд);
+                             повторный запуск начинает запись, ещё один — останавливает
+      --settings             окно настроек: папки, имя файла, горячие клавиши
       --delay СЕК            задержка перед снимком
       --fullscreen           открыть файл на весь экран
       --early-exit           закрыться после копирования или сохранения
@@ -148,7 +155,24 @@ fn main() {
         settings_window();
         return;
     }
+    if let Ok(Some(spec)) = args.opt_value_from_str::<_, String>("--recorder") {
+        capture::make_dpi_aware();
+        record::run(&spec);
+        return;
+    }
     let last = args.contains("--last");
+    let goal = if args.contains("--record") {
+        // Запись уже идёт — та же клавиша её останавливает.
+        if record::stop_running() {
+            return;
+        }
+        record::check().unwrap_or_else(|e| fail(&e));
+        app::Goal::Record
+    } else if args.contains("--text") {
+        app::Goal::Text
+    } else {
+        app::Goal::Shot
+    };
     let file: Option<String> = args.opt_value_from_str(["-f", "--filename"]).unwrap_or(None);
     let output: Option<String> = args.opt_value_from_str(["-o", "--output-filename"]).unwrap_or(None);
     let delay: Option<f32> = args.opt_value_from_str("--delay").unwrap_or(None);
@@ -283,6 +307,7 @@ fn main() {
     }
 
     let opts = app::Options {
+        goal,
         output,
         last,
         early_exit,
@@ -301,7 +326,7 @@ fn settings_window() {
         .with_title("Pometka — настройки")
         .with_app_id("pometka")
         .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }))
-        .with_inner_size([500.0, 400.0])
+        .with_inner_size([540.0, 550.0])
         .with_resizable(false);
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     if let Err(e) = eframe::run_native("Pometka settings", native, Box::new(|cc| Ok(Box::new(settings::Window::new(cc))))) {

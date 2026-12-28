@@ -124,6 +124,13 @@ pub enum Action {
     Apply,
     Cancel,
     Pipette,
+    Text,
+    Hide,
+    Record,
+    Stop,
+    /// Звук компьютера: включён или нет.
+    Sound(bool),
+    Mic(bool),
 }
 
 /// Кнопка-иконка 28×28 для действия. Возвращает true при клике.
@@ -212,6 +219,53 @@ pub fn paint_action(p: &egui::Painter, r: Rect, action: Action, c: Color32) {
             p.circle_filled(at(r, 0.86, 0.14), r.width() * 0.15, c);
             p.line_segment([at(r, 0.45, 0.25), at(r, 0.75, 0.55)], Stroke::new(1.8f32, c));
             p.add(Shape::closed_line(vec![at(r, 0.5, 0.36), at(r, 0.64, 0.5), at(r, 0.2, 0.94), at(r, 0.04, 0.96), at(r, 0.06, 0.8)], Stroke::new(1.2f32, c)));
+        }
+        Action::Text => {
+            // уголки рамки вокруг буквы
+            for (x, y, dx, dy) in [(0.0, 0.0, 0.25, 0.25), (1.0, 0.0, -0.25, 0.25), (0.0, 1.0, 0.25, -0.25), (1.0, 1.0, -0.25, -0.25)] {
+                p.add(Shape::line(vec![at(r, x + dx, y), at(r, x, y), at(r, x, y + dy)], st));
+            }
+            p.line_segment([at(r, 0.27, 0.28), at(r, 0.73, 0.28)], Stroke::new(1.8f32, c));
+            p.line_segment([at(r, 0.5, 0.28), at(r, 0.5, 0.78)], Stroke::new(1.8f32, c));
+        }
+        Action::Hide => {
+            // перечёркнутый глаз
+            let lid = |s: f32| (0..=10).map(|i| i as f32 / 10.0).map(|t| at(r, t, 0.5 + s * 0.34 * (t * std::f32::consts::PI).sin())).collect::<Vec<_>>();
+            p.add(Shape::line(lid(-1.0), st));
+            p.add(Shape::line(lid(1.0), st));
+            p.circle_filled(r.center(), r.width() * 0.15, c);
+            p.line_segment([at(r, 0.1, 0.95), at(r, 0.9, 0.05)], Stroke::new(1.8f32, c));
+        }
+        Action::Record => {
+            p.circle_stroke(r.center(), r.width() * 0.5, st);
+            p.circle_filled(r.center(), r.width() * 0.27, Color32::from_rgb(0xe5, 0x1c, 0x23));
+        }
+        Action::Sound(on) => {
+            // динамик с волнами
+            p.rect_filled(Rect::from_min_max(at(r, 0.0, 0.34), at(r, 0.2, 0.66)), 0.0f32, c);
+            p.add(Shape::convex_polygon(vec![at(r, 0.15, 0.34), at(r, 0.45, 0.08), at(r, 0.45, 0.92), at(r, 0.15, 0.66)], c, Stroke::NONE));
+            if on {
+                for k in [0.2, 0.42] {
+                    let arc = (0..=8).map(|i| (i as f32 / 8.0 - 0.5) * 1.7).map(|a| at(r, 0.5 + k * a.cos(), 0.5 + k * a.sin())).collect();
+                    p.add(Shape::line(arc, st));
+                }
+            } else {
+                p.line_segment([at(r, 0.62, 0.34), at(r, 0.94, 0.66)], st);
+                p.line_segment([at(r, 0.94, 0.34), at(r, 0.62, 0.66)], st);
+            }
+        }
+        Action::Mic(on) => {
+            p.rect_filled(Rect::from_min_max(at(r, 0.35, 0.0), at(r, 0.65, 0.58)), r.width() * 0.15, c);
+            let cup = (0..=10).map(|i| std::f32::consts::PI * i as f32 / 10.0).map(|a| at(r, 0.5 + 0.32 * a.cos(), 0.44 + 0.32 * a.sin())).collect();
+            p.add(Shape::line(cup, st));
+            p.line_segment([at(r, 0.5, 0.76), at(r, 0.5, 1.0)], st);
+            p.line_segment([at(r, 0.3, 1.0), at(r, 0.7, 1.0)], st);
+            if !on {
+                p.line_segment([at(r, 0.08, 0.94), at(r, 0.92, 0.06)], Stroke::new(1.8f32, c));
+            }
+        }
+        Action::Stop => {
+            p.rect_filled(Rect::from_min_max(at(r, 0.1, 0.1), at(r, 0.9, 0.9)), 2.0f32, c);
         }
         Action::Open => {
             // папка

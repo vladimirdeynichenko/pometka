@@ -1,0 +1,1043 @@
+// Copyright (c) 2026 Vladimir Deynichenko
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Запись выбранной области на видео, не дольше `LIMIT` секунд, по желанию
+//! со звуком компьютера и микрофоном.
+//!
+//! Пишет отдельный процесс `pometka --recorder` с маленькой панелью: сначала выбор звука
+//! и кнопка «Начать», потом время, стоп и отмена.
+//! Windows — GDI и Media Foundation (H.264 в MP4), Linux на X11 — установленный ffmpeg,
+//! macOS — системная программа screencapture.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Pos2, Rect, RichText, ViewportCommand};
+
+use crate::toolicons::{action_button, paint_action, Action};
+
+/// Предел длительности в секундах.
+pub const LIMIT: u32 = 60;
+#[cfg(not(target_os = "macos"))]
+const FPS: u32 = 30;
+const PANEL: egui::Vec2 = egui::vec2(372.0, 44.0);
+
+/// Область: x, y, ширина, высота в координатах рабочего стола.
+pub type Area = [i32; 4];
+
+/// Можно ли здесь записывать.
+pub fn check() -> Result<(), String> {
+    engine::check()
+}
+
+pub fn spawn(area: Area, monitor: Area) -> Result<(), String> {
+    check()?;
+    if area[2] < 64 || area[3] < 64 {
+        return Err("Для видео нужна область не меньше 64×64".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let spec = area.iter().chain(&monitor).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    std::process::Command::new(exe).args(["--recorder", &spec]).env_remove("POMETKA_SCRIPT").spawn().map(|_| ()).map_err(|e| format!("Запись не запускается: {e}"))
+}
+
+// ---------- Остановка той же клавишей ----------
+
+fn mark(ext: &str) -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join(format!("pometka-recording.{ext}"))
+}
+
+/// Если панель записи уже открыта — попросить её начать запись, а идущую — закончить.
+pub fn stop_running() -> bool {
+    // Открытая панель обновляет свой файл каждую секунду (непустой: запись нуля байт
+    // в Windows не меняет время файла).
+    let fresh = std::fs::metadata(mark("on")).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |d| d < Duration::from_secs(3)));
+    fresh && std::fs::write(mark("stop"), b"").is_ok()
+}
+
+// ---------- Панель ----------
+
+enum Stage {
+    /// Выбор звука, запись ещё не идёт.
+    Ready,
+    Recording,
+    /// Файл дописывается; true — запись отменена.
+    Ending(bool),
+    Done(Instant),
+}
+
+struct Panel {
+    area: Area,
+    dir: PathBuf,
+    rec: Option<engine::Rec>,
+    border: Option<engine::Border>,
+    path: PathBuf,
+    stage: Stage,
+    at: Pos2,
+    frames: u32,
+    beat: Instant,
+    /// Звук компьютера и микрофон.
+    on: [bool; 2],
+    /// Сообщение о звуке, пока его показывают.
+    note: Option<(String, Instant)>,
+    shot: Option<PathBuf>,
+    shot_rec: bool,
+    flips: Vec<(f32, usize)>,
+}
+
+pub fn run(spec: &str) {
+    let v: Vec<i32> = spec.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x, y, w, h, mx, my, mw, mh] = v[..] else { crate::fail("неверная область записи") };
+    let set = crate::settings::Settings::load();
+    let on = [set.sound, set.mic];
+    let dir = set.video_folder();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::fail(&format!("не создаётся папка видео {}: {e}", dir.display()));
+    }
+    let zone = Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32));
+    let mon = Rect::from_min_size(pos2(mx as f32, my as f32), vec2(mw as f32, mh as f32));
+
+    #[cfg(target_os = "linux")]
+    std::env::set_var("WINIT_X11_SCALE_FACTOR", "1");
+    let at = place(zone, mon, PANEL);
+    let vp = egui::ViewportBuilder::default()
+        .with_title("Pometka — запись")
+        .with_app_id("pometka")
+        .with_icon(std::sync::Arc::new(egui::IconData { rgba: crate::icon::render(64), width: 64, height: 64 }))
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_active(false)
+        .with_position(at)
+        .with_inner_size(PANEL);
+    let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    let res = eframe::run_native(
+        "Pometka recorder",
+        native,
+        Box::new(move |cc| {
+            cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+            let _ = std::fs::remove_file(mark("stop"));
+            let _ = std::fs::write(mark("on"), b"1");
+            let area = [x, y, w, h];
+            let flips = std::env::var("POMETKA_RECORD_FLIP").unwrap_or_default();
+            let flips = flips.split(',').filter_map(|s| s.split_once(':')).filter_map(|(t, i)| Some((t.parse().ok()?, i.parse().ok().filter(|i| *i < 2)?))).collect();
+            let shot = std::env::var_os("POMETKA_RECORD_SHOT").map(PathBuf::from);
+            Ok(Box::new(Panel { area, dir, rec: None, border: engine::Border::new(area), path: PathBuf::new(), stage: Stage::Ready, at, frames: 0, beat: Instant::now(), on, note: None, shot, shot_rec: false, flips }))
+        }),
+    );
+    let _ = std::fs::remove_file(mark("on"));
+    if let Err(e) = res {
+        crate::fail(&format!("не удалось открыть окно: {e}"));
+    }
+}
+
+/// Панель под областью, иначе над ней, иначе внутри снизу.
+fn place(area: Rect, mon: Rect, size: egui::Vec2) -> Pos2 {
+    let gap = 10.0;
+    let y = if area.max.y + gap + size.y <= mon.max.y {
+        area.max.y + gap
+    } else if area.min.y - gap - size.y >= mon.min.y {
+        area.min.y - gap - size.y
+    } else {
+        area.max.y.min(mon.max.y) - gap - size.y
+    };
+    let x = area.center().x - size.x / 2.0;
+    pos2(x.clamp(mon.min.x, (mon.max.x - size.x).max(mon.min.x)), y.max(mon.min.y)).round()
+}
+
+impl Panel {
+    fn begin(&mut self) {
+        self.path = self.dir.join(crate::settings::expand("pometka-%Y-%m-%d_%H-%M-%S").unwrap_or_default() + engine::EXT);
+        match engine::Rec::start(self.area, &self.path, self.on) {
+            Ok(rec) => self.rec = Some(rec),
+            Err(e) => {
+                let _ = std::fs::remove_file(mark("on"));
+                crate::fail(&e);
+            }
+        }
+        self.stage = Stage::Recording;
+    }
+
+    /// Закрыть панель, ничего не записав.
+    fn leave(&self) -> ! {
+        let _ = std::fs::remove_file(mark("on"));
+        std::process::exit(0);
+    }
+
+    fn end(&mut self, cancel: bool) {
+        if let (Stage::Recording, Some(rec)) = (&self.stage, &mut self.rec) {
+            rec.stop();
+            self.stage = Stage::Ending(cancel);
+            let _ = std::fs::remove_file(mark("on"));
+        }
+    }
+
+    /// Включить или выключить звук; выбор запоминается.
+    fn toggle(&mut self, i: usize) {
+        self.on[i] = !self.on[i];
+        let mut s = crate::settings::Settings::load();
+        [&mut s.sound, &mut s.mic][i].clone_from(&self.on[i]);
+        if let Err(e) = s.save() {
+            eprintln!("pometka: {e}");
+        }
+        if let Some(rec) = &mut self.rec {
+            rec.set_sound(self.on);
+        }
+    }
+
+    /// Кнопки звука справа налево; вернёт нажатую.
+    fn sound_buttons(&self, ui: &mut egui::Ui) -> Option<usize> {
+        let mut flip = None;
+        let tip = |what: &str, on: bool| format!("{what}: {}", if on { "записывается, нажмите, чтобы выключить" } else { "не записывается, нажмите, чтобы включить" });
+        if action_button(ui, Action::Mic(self.on[1]), self.on[1], true, &tip("Микрофон", self.on[1])) {
+            flip = Some(1);
+        }
+        if engine::SYSTEM_SOUND && action_button(ui, Action::Sound(self.on[0]), self.on[0], true, &tip("Звук компьютера", self.on[0])) {
+            flip = Some(0);
+        }
+        flip
+    }
+}
+
+impl eframe::App for Panel {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.frames += 1;
+        if self.frames < 30 {
+            engine::dress(frame, self.at, PANEL * ctx.pixels_per_point());
+        }
+        if self.beat.elapsed() > Duration::from_secs(1) && matches!(self.stage, Stage::Ready | Stage::Recording) {
+            self.beat = Instant::now();
+            let _ = std::fs::write(mark("on"), b"1");
+        }
+        if std::fs::remove_file(mark("stop")).is_ok() {
+            if matches!(self.stage, Stage::Ready) {
+                self.begin();
+            } else {
+                self.end(false);
+            }
+        }
+        // Окно закрывают — сначала дописать файл.
+        if ctx.input(|i| i.viewport().close_requested()) && !matches!(self.stage, Stage::Ready | Stage::Done(_)) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.end(false);
+        }
+        if !matches!(self.stage, Stage::Done(_)) {
+            if let Some(res) = self.rec.as_mut().and_then(|r| r.finished()) {
+                self.border = None;
+                let _ = std::fs::remove_file(mark("on"));
+                if matches!(self.stage, Stage::Ending(true)) {
+                    let _ = std::fs::remove_file(&self.path);
+                    std::process::exit(0);
+                }
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&self.path);
+                    crate::fail(&e);
+                }
+                eprintln!("pometka: видео {}", self.path.display());
+                self.stage = Stage::Done(Instant::now());
+            }
+        }
+
+        if let Some((i, text)) = self.rec.as_mut().and_then(|r| r.trouble()) {
+            self.on[i] = false;
+            if !engine::LIVE_SOUND {
+                self.on = [false; 2]; // ffmpeg перезапущен совсем без звука
+            }
+            self.note = Some((text, Instant::now()));
+        }
+        self.note.take_if(|n| n.1.elapsed() > Duration::from_secs(4));
+
+        let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10.0, 8.0));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            ui.horizontal_centered(|ui| match &self.stage {
+                Stage::Ready => {
+                    let (mut start, mut leave) = (false, false);
+                    let mut flip = None;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        leave = action_button(ui, Action::Cancel, false, true, "Закрыть без записи (Esc)");
+                        start = start_button(ui);
+                        ui.add_space(4.0);
+                        flip = self.sound_buttons(ui);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let what = match [self.on[0] && engine::SYSTEM_SOUND, self.on[1]] {
+                                [true, true] => "Звук и микрофон",
+                                [true, false] => "Звук компьютера",
+                                [false, true] => "Микрофон",
+                                _ => "Без звука",
+                            };
+                            ui.label(RichText::new(what).color(Color32::from_gray(190)));
+                        });
+                    });
+                    if let Some(i) = flip {
+                        self.toggle(i);
+                    }
+                    if leave || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.leave();
+                    }
+                    if start || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.begin();
+                    }
+                }
+                Stage::Recording => {
+                    let t = self.rec.as_ref().map_or(Duration::ZERO, |r| r.elapsed());
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    paint_action(ui.painter(), r, Action::Record, Color32::from_gray(200));
+                    let clock = |s: u32| format!("{}:{:02}", s / 60, s % 60);
+                    ui.label(RichText::new(clock((t.as_secs() as u32).min(LIMIT))).monospace().size(15.0).strong());
+                    let note = self.note.as_ref().map(|n| n.0.clone());
+                    if let Some(n) = &note {
+                        ui.label(RichText::new(n).color(Color32::from_rgb(0xff, 0xb0, 0x40)));
+                    }
+                    if note.is_none() {
+                        ui.add(egui::ProgressBar::new(t.as_secs_f32() / LIMIT as f32).desired_width(88.0).desired_height(5.0).fill(Color32::from_rgb(0xe5, 0x1c, 0x23)));
+                        ui.label(RichText::new(clock(LIMIT)).monospace().color(Color32::from_gray(150)));
+                    }
+                    let mut act = None;
+                    let mut flip = None;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(ui, Action::Cancel, false, true, "Отменить и удалить запись") {
+                            act = Some(true);
+                        }
+                        if action_button(ui, Action::Stop, false, true, "Остановить и сохранить") {
+                            act = Some(false);
+                        }
+                        if engine::LIVE_SOUND {
+                            flip = self.sound_buttons(ui);
+                        } else {
+                            // Звук выбран до начала: показать, что пишется.
+                            for (on, icon, tip) in [(self.on[1], Action::Mic(true), "Микрофон записывается"), (self.on[0] && engine::SYSTEM_SOUND, Action::Sound(true), "Звук компьютера записывается")] {
+                                if on {
+                                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                                    paint_action(ui.painter(), r.shrink(6.0), icon, Color32::from_gray(200));
+                                    resp.on_hover_text(tip);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(i) = flip {
+                        self.toggle(i);
+                    }
+                    if let Some(cancel) = act {
+                        self.end(cancel);
+                    }
+                }
+                Stage::Ending(_) => {
+                    ui.spinner();
+                    ui.label("Сохраняю видео…");
+                }
+                Stage::Done(_) => {
+                    let mut close = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close |= action_button(ui, Action::Cancel, false, true, "Закрыть");
+                        if action_button(ui, Action::Open, false, true, "Показать видео в папке") {
+                            reveal(&self.path);
+                            close = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(egui::Label::new(format!("Готово: {name}")).truncate()).on_hover_text(self.path.display().to_string());
+                        });
+                    });
+                    if close {
+                        std::process::exit(0);
+                    }
+                }
+            });
+        });
+        if let Stage::Done(t) = &mut self.stage {
+            // Пока курсор на панели, она не исчезает.
+            if ctx.input(|i| i.pointer.has_pointer()) {
+                *t = Instant::now();
+            } else if t.elapsed() > Duration::from_secs(6) {
+                std::process::exit(0);
+            }
+        }
+        self.test_shot(ctx);
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+impl Panel {
+    /// Проверка без мыши: кадр своей панели (`POMETKA_RECORD_SHOT`), переключение звука (`POMETKA_RECORD_FLIP`).
+    fn test_shot(&mut self, ctx: &egui::Context) {
+        // Переключить звук на ходу: «секунда:источник,…».
+        if let Some((at, i)) = self.flips.first().copied() {
+            if self.rec.as_ref().is_some_and(|r| r.elapsed().as_secs_f32() > at) {
+                self.flips.remove(0);
+                self.toggle(i);
+            }
+        }
+        let Some(p) = &self.shot else { return };
+        // Кадр до начала, потом кадр идущей записи с добавкой «-rec» в имени.
+        let recording = matches!(self.stage, Stage::Recording);
+        if self.frames == 15 || (recording && !self.shot_rec && self.rec.as_ref().is_some_and(|r| r.elapsed().as_secs() >= 1)) {
+            self.shot_rec = recording;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot);
+        }
+        let img = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+        if let Some(img) = img {
+            let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            if let Some(i) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw) {
+                let _ = i.save(if recording { p.with_extension("rec.png") } else { p.clone() });
+            }
+        }
+    }
+}
+
+/// Красная кнопка «Начать».
+fn start_button(ui: &mut egui::Ui) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(92.0, 28.0), egui::Sense::click());
+    let red = if resp.hovered() { Color32::from_rgb(0xf2, 0x3a, 0x40) } else { Color32::from_rgb(0xd8, 0x1a, 0x21) };
+    ui.painter().rect_filled(r, 6.0f32, red);
+    ui.painter().circle_filled(pos2(r.min.x + 16.0, r.center().y), 5.0, Color32::WHITE);
+    ui.painter().text(pos2(r.min.x + 28.0, r.center().y), egui::Align2::LEFT_CENTER, "Начать", egui::FontId::proportional(14.0), Color32::WHITE);
+    resp.on_hover_text(format!("Начать запись, до {LIMIT} секунд (Enter)")).clicked()
+}
+
+/// Показать файл в проводнике.
+fn reveal(p: &Path) {
+    use std::process::Command;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Проводнику нужны кавычки только вокруг пути.
+        let _ = Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg("-R").arg(p).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(p.parent().unwrap_or(p)).spawn();
+}
+
+/// Запись внешней программой: ffmpeg на Linux, screencapture на Mac.
+#[cfg(not(windows))]
+struct Outer {
+    child: std::process::Child,
+    began: Instant,
+}
+
+#[cfg(not(windows))]
+impl Outer {
+    fn finished(&mut self, path: &Path, who: &str) -> Option<Result<(), String>> {
+        use std::io::Read;
+        match self.child.try_wait() {
+            Ok(None) => None,
+            Err(e) => Some(Err(format!("{who}: {e}"))),
+            // Код возврата при остановке бывает разным; главное — непустой файл.
+            Ok(Some(_)) if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) => Some(Ok(())),
+            Ok(Some(_)) => {
+                let mut s = String::new();
+                if let Some(e) = self.child.stderr.as_mut() {
+                    let _ = e.read_to_string(&mut s);
+                }
+                Some(Err(format!("Видео не записалось ({who}). {}", s.lines().last().unwrap_or(""))))
+            }
+        }
+    }
+}
+
+// ---------- Windows ----------
+
+#[cfg(windows)]
+mod engine {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::core::{w, Result as WinResult, HSTRING};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Media::MediaFoundation::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    use crate::sound::{Mixer, RATE};
+
+    pub const EXT: &str = ".mp4";
+    pub const SYSTEM_SOUND: bool = true;
+    pub const LIVE_SOUND: bool = true;
+
+    pub fn check() -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Общее у панели и потока записи.
+    #[derive(Default)]
+    struct Shared {
+        on: [AtomicBool; 2],
+        trouble: Mutex<Option<(usize, String)>>,
+    }
+
+    pub struct Rec {
+        shared: Arc<Shared>,
+        stop: Arc<AtomicBool>,
+        began: Arc<OnceLock<Instant>>,
+        rx: Receiver<Result<(), String>>,
+    }
+
+    impl Rec {
+        pub fn start(area: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
+            let (tx, rx) = channel();
+            let shared = Arc::new(Shared { on: on.map(AtomicBool::new), ..Default::default() });
+            let sh = shared.clone();
+            let (stop, began) = (Arc::new(AtomicBool::new(false)), Arc::new(OnceLock::new()));
+            let (s, b, p) = (stop.clone(), began.clone(), path.to_path_buf());
+            std::thread::spawn(move || {
+                let res = unsafe { write(area, &p, &s, &b, &sh) };
+                let _ = tx.send(res.map_err(|e| format!("Видео не записалось: {}", e.message())));
+            });
+            Ok(Rec { shared, stop, began, rx })
+        }
+
+        pub fn set_sound(&mut self, on: [bool; 2]) {
+            for (a, v) in self.shared.on.iter().zip(on) {
+                a.store(v, Ordering::Relaxed);
+            }
+        }
+
+        /// Источник звука, который не удалось включить, и что об этом сказать.
+        pub fn trouble(&mut self) -> Option<(usize, String)> {
+            self.shared.trouble.lock().ok()?.take()
+        }
+
+        pub fn stop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.began.get().map_or(Duration::ZERO, |t| t.elapsed())
+        }
+
+        pub fn finished(&mut self) -> Option<Result<(), String>> {
+            use std::sync::mpsc::TryRecvError;
+            match self.rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("Запись прервалась".into())),
+            }
+        }
+    }
+
+    /// Панель — на место в физических пикселях и вне записи.
+    pub fn dress(frame: &eframe::Frame, at: Pos2, size: egui::Vec2) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(h) = frame.window_handle() else { return };
+        let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+        unsafe {
+            let h = HWND(h.hwnd.get() as *mut _);
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            // `at` рассчитан для масштаба 100 %: сдвинуть, чтобы крупная панель осталась по центру и на экране.
+            let extra = size - PANEL;
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(windows::Win32::Foundation::POINT { x: at.x as i32, y: at.y as i32 }, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let m = mi.rcMonitor;
+            let x = ((at.x - extra.x / 2.0) as i32).min(m.right - size.x as i32).max(m.left);
+            let y = (at.y as i32).min(m.bottom - size.y as i32).max(m.top);
+            let _ = SetWindowPos(h, HWND_TOPMOST, x, y, size.x as i32, size.y as i32, SWP_NOACTIVATE);
+        }
+    }
+
+    /// Рамка вокруг области, пока жива эта структура.
+    pub struct Border(Arc<AtomicBool>);
+
+    impl Border {
+        pub fn new(area: Area) -> Option<Border> {
+            let off = Arc::new(AtomicBool::new(false));
+            let o = off.clone();
+            std::thread::spawn(move || unsafe { border(area, &o) });
+            Some(Border(off))
+        }
+    }
+
+    impl Drop for Border {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    unsafe extern "system" fn plain(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, wp, lp)
+    }
+
+    /// Красная рамка снаружи области: видно, что записывается. Мышь проходит сквозь неё.
+    unsafe fn border([x, y, w, h]: Area, off: &AtomicBool) {
+        const T: i32 = 3;
+        let class = w!("PometkaRecordFrame");
+        let wc = WNDCLASSW { lpfnWndProc: Some(plain), lpszClassName: class, hbrBackground: CreateSolidBrush(COLORREF(0x231ce5)), ..Default::default() };
+        RegisterClassW(&wc);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let Ok(win) = CreateWindowExW(ex, class, w!(""), WS_POPUP, x - T, y - T, w + 2 * T, h + 2 * T, None, None, None, None) else { return };
+        let _ = SetLayeredWindowAttributes(win, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetWindowDisplayAffinity(win, WDA_EXCLUDEFROMCAPTURE);
+        let ring = CreateRectRgn(0, 0, w + 2 * T, h + 2 * T);
+        let hole = CreateRectRgn(T, T, w + T, h + T);
+        CombineRgn(ring, ring, hole, RGN_DIFF);
+        let _ = DeleteObject(hole);
+        SetWindowRgn(win, ring, true); // область теперь принадлежит окну
+        let _ = ShowWindow(win, SW_SHOWNOACTIVATE);
+        while !off.load(Ordering::Relaxed) {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = DestroyWindow(win);
+    }
+
+    /// Размер кадра: чётный и не больше, чем принимает кодировщик H.264.
+    pub(super) fn frame_size(w: i32, h: i32) -> (i32, i32) {
+        let k = (4096.0 / w as f64).min(2304.0 / h as f64).min(1.0);
+        (((w as f64 * k) as i32) & !1, ((h as f64 * k) as i32) & !1)
+    }
+
+    /// BGRA → NV12, BT.709 с ограниченным диапазоном.
+    pub(super) fn to_nv12(src: &[u8], w: usize, h: usize, dst: &mut [u8]) {
+        let (luma, chroma) = dst.split_at_mut(w * h);
+        for (s, d) in src.chunks_exact(4).zip(luma.iter_mut()) {
+            *d = (16 + ((47 * s[2] as u32 + 157 * s[1] as u32 + 16 * s[0] as u32 + 128) >> 8)) as u8;
+        }
+        for (rows, out) in src.chunks_exact(w * 8).zip(chroma.chunks_exact_mut(w)) {
+            let (top, low) = rows.split_at(w * 4);
+            for ((a, b), uv) in top.chunks_exact(8).zip(low.chunks_exact(8)).zip(out.chunks_exact_mut(2)) {
+                let sum = |c: usize| a[c] as i32 + a[c + 4] as i32 + b[c] as i32 + b[c + 4] as i32;
+                let (b, g, r) = (sum(0), sum(1), sum(2));
+                uv[0] = (128 + ((-26 * r - 86 * g + 112 * b + 512) >> 10)) as u8;
+                uv[1] = (128 + ((112 * r - 102 * g - 10 * b + 512) >> 10)) as u8;
+            }
+        }
+    }
+
+    unsafe fn writer(path: &Path, w: u32, h: u32, hardware: bool, sound: bool) -> WinResult<(IMFSinkWriter, u32, Option<u32>)> {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(windows::core::Error::empty)?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)?;
+        let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attrs)?;
+        let media = |sub: &windows::core::GUID| -> WinResult<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, (FPS as u64) << 32 | 1)?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
+            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            Ok(t)
+        };
+        let out = media(&MFVideoFormat_H264)?;
+        let rate = (w as u64 * h as u64 * FPS as u64 / 12).clamp(1_500_000, 20_000_000) as u32;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, rate)?;
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        let i = sink.AddStream(&out)?;
+        sink.SetInputMediaType(i, &media(&MFVideoFormat_NV12)?, None)?;
+        let audio = if sound {
+            let media = |sub: &windows::core::GUID, bytes: u32| -> WinResult<IMFMediaType> {
+                let t = MFCreateMediaType()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
+                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+                Ok(t)
+            };
+            let a = sink.AddStream(&media(&MFAudioFormat_AAC, 20_000)?)?; // 160 кбит/с
+            let pcm = media(&MFAudioFormat_PCM, RATE as u32 * 4)?;
+            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            sink.SetInputMediaType(a, &pcm, None)?;
+            Some(a)
+        } else {
+            None
+        };
+        sink.BeginWriting()?;
+        Ok((sink, i, audio))
+    }
+
+    unsafe fn sample(data: &[u8], time: i64, len: i64) -> WinResult<IMFSample> {
+        let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+        let mut p = std::ptr::null_mut();
+        buf.Lock(&mut p, None, None)?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        buf.Unlock()?;
+        buf.SetCurrentLength(data.len() as u32)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buf)?;
+        s.SetSampleTime(time)?;
+        s.SetSampleDuration(len)?;
+        Ok(s)
+    }
+
+    unsafe fn write(area: Area, path: &Path, stop: &AtomicBool, began: &OnceLock<Instant>, shared: &Shared) -> WinResult<()> {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let (w, h) = frame_size(area[2], area[3]);
+        // Видеокарта разгружает процессор; если она не справилась, кодирует Windows.
+        // Без кодировщика AAC (Windows N) видео пишется без звука.
+        let (sink, stream, audio) = [(true, true), (false, true), (true, false)]
+            .into_iter()
+            .find_map(|(hw, snd)| writer(path, w as u32, h as u32, hw, snd).ok())
+            .map_or_else(|| writer(path, w as u32, h as u32, false, false), Ok)?;
+        let mut grab = Grab::new(area, w, h)?;
+        let size = (w * h) as usize * 3 / 2;
+        let t0 = *began.get_or_init(Instant::now);
+        let mut mixer = Mixer::new();
+        let mut hear = |end: Option<Duration>| -> WinResult<()> {
+            let on = [0, 1].map(|i| shared.on[i].load(Ordering::Relaxed));
+            let failed = |i: usize, e: windows::core::Error| {
+                eprintln!("pometka: звук: {e}");
+                shared.on[i].store(false, Ordering::Relaxed);
+                if let Ok(mut t) = shared.trouble.lock() {
+                    *t = Some((i, if i == 1 { "Микрофон недоступен".into() } else { "Звук недоступен".into() }));
+                }
+            };
+            let Some(audio) = audio else {
+                if let Some(i) = on.iter().position(|v| *v) {
+                    failed(i, windows::core::Error::empty());
+                }
+                return Ok(());
+            };
+            let (from, pcm) = mixer.pull(on, end, failed);
+            if pcm.is_empty() {
+                return Ok(());
+            }
+            let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let time = |f: i64| f * 10_000_000 / RATE;
+            sink.WriteSample(audio, &sample(&bytes, time(from), time(pcm.len() as i64 / 2))?)
+        };
+        let mut nv12 = vec![0u8; size];
+        let mut length = Duration::ZERO;
+        let step = Duration::from_secs(1) / FPS;
+        let mut next = t0;
+        while !stop.load(Ordering::Relaxed) {
+            let t = t0.elapsed();
+            if t + step > Duration::from_secs(LIMIT as u64) {
+                break;
+            }
+            to_nv12(grab.frame(t), w as usize, h as usize, &mut nv12);
+            sink.WriteSample(stream, &sample(&nv12, (t.as_nanos() / 100) as i64, (step.as_nanos() / 100) as i64)?)?;
+            length = t + step;
+            hear(None)?;
+            next += step;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now; // не успеваем — пропустить, а не догонять
+            }
+        }
+        std::thread::sleep(Mixer::tail());
+        hear(Some(length))?;
+        sink.Finalize()?;
+        drop(sink);
+        let _ = MFShutdown();
+        Ok(())
+    }
+
+    /// Чтение области экрана вместе с курсором в одну и ту же память.
+    struct Grab {
+        area: Area,
+        w: i32,
+        h: i32,
+        screen: HDC,
+        mem: HDC,
+        bits: *mut u8,
+        /// Проверка без чтения экрана: рисованные кадры.
+        test: bool,
+    }
+
+    impl Grab {
+        unsafe fn new(area: Area, w: i32, h: i32) -> WinResult<Grab> {
+            let test = std::env::var_os("POMETKA_RECORD_TEST").is_some();
+            let screen = if test { HDC::default() } else { GetDC(None) };
+            let mem = CreateCompatibleDC(screen);
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            SelectObject(mem, bmp);
+            SetStretchBltMode(mem, HALFTONE);
+            Ok(Grab { area, w, h, screen, mem, bits: bits as *mut u8, test })
+        }
+
+        /// Если экран сейчас не читается (блокировка, запрос прав), остаётся прошлый кадр.
+        unsafe fn frame(&mut self, t: Duration) -> &[u8] {
+            let [x, y, aw, ah] = self.area;
+            let (w, h) = (self.w, self.h);
+            if self.test {
+                let _ = PatBlt(self.mem, 0, 0, w, h, WHITENESS);
+                let _ = PatBlt(self.mem, (t.as_millis() as i32 / 10) % w, 0, 40, h, BLACKNESS);
+            } else if aw - w <= 1 && ah - h <= 1 {
+                let _ = BitBlt(self.mem, 0, 0, w, h, self.screen, x, y, SRCCOPY);
+            } else {
+                let _ = StretchBlt(self.mem, 0, 0, w, h, self.screen, x, y, aw, ah, SRCCOPY);
+            }
+            if !self.test {
+                self.cursor();
+            }
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.bits, (w * h) as usize * 4)
+        }
+
+        unsafe fn cursor(&self) {
+            let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut ci).is_err() || ci.flags != CURSOR_SHOWING {
+                return;
+            }
+            let mut ii = ICONINFO::default();
+            if GetIconInfo(ci.hCursor, &mut ii).is_err() {
+                return;
+            }
+            let _ = DeleteObject(ii.hbmMask);
+            let _ = DeleteObject(ii.hbmColor);
+            let [x, y, aw, ah] = self.area;
+            let cx = (ci.ptScreenPos.x - x) * self.w / aw - ii.xHotspot as i32;
+            let cy = (ci.ptScreenPos.y - y) * self.h / ah - ii.yHotspot as i32;
+            let _ = DrawIconEx(self.mem, cx, cy, ci.hCursor, 0, 0, 0, None, DI_NORMAL);
+        }
+    }
+}
+
+// ---------- Linux ----------
+
+#[cfg(target_os = "linux")]
+mod engine {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub const EXT: &str = ".mp4";
+    pub const SYSTEM_SOUND: bool = true;
+    pub const LIVE_SOUND: bool = false;
+
+    pub fn check() -> Result<(), String> {
+        if crate::linux::is_wayland() {
+            return Err("На Wayland запись видео в Pometka пока не работает. В GNOME есть своя: Ctrl+Alt+Shift+R, в KDE — Spectacle".into());
+        }
+        Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| "Для записи видео установите ffmpeg, например: sudo apt install ffmpeg".into())
+    }
+
+    pub struct Rec {
+        run: Outer,
+        path: PathBuf,
+        area: Area,
+        on: [bool; 2],
+        trouble: Option<(usize, String)>,
+    }
+
+    impl Rec {
+        pub fn start(area: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
+            Ok(Rec { run: Self::ffmpeg(area, path, on)?, path: path.into(), area, on, trouble: None })
+        }
+
+        fn ffmpeg([x, y, w, h]: Area, path: &Path, on: [bool; 2]) -> Result<Outer, String> {
+            let list = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().map_err(|e| e.to_string())?;
+            let list = String::from_utf8_lossy(&list.stdout).into_owned();
+            // В Fedora ffmpeg собран без libx264.
+            let codec: &[&str] = if list.contains("libx264") {
+                &["libx264", "-preset", "veryfast", "-crf", "23"]
+            } else if list.contains("libopenh264") {
+                &["libopenh264", "-b:v", "6M"]
+            } else {
+                &["mpeg4", "-q:v", "4"]
+            };
+            // Звук отдают PulseAudio и PipeWire: выход компьютера и микрофон.
+            let mut sound: Vec<&str> = Vec::new();
+            for (_, dev) in on.iter().zip(["@DEFAULT_MONITOR@", "@DEFAULT_SOURCE@"]).filter(|(on, _)| **on) {
+                sound.extend(["-thread_queue_size", "1024", "-f", "pulse", "-i", dev]);
+            }
+            match on {
+                [true, true] => sound.extend(["-filter_complex", "[1:a][2:a]amix=inputs=2:normalize=0[a]", "-map", "0:v", "-map", "[a]"]),
+                [false, false] => {}
+                _ => sound.extend(["-map", "0:v", "-map", "1:a"]),
+            }
+            let child = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "x11grab", "-framerate", &FPS.to_string()])
+                .args(["-video_size", &format!("{}x{}", w & !1, h & !1), "-grab_x", &x.to_string(), "-grab_y", &y.to_string()])
+                .args(["-i", &std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into())])
+                .args(sound)
+                .args(["-t", &LIMIT.to_string(), "-c:v"])
+                .args(codec)
+                .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("ffmpeg не запускается: {e}"))?;
+            Ok(Outer { child, began: Instant::now() })
+        }
+
+        /// ffmpeg выбирает звук при запуске: на ходу его не сменить.
+        pub fn set_sound(&mut self, _: [bool; 2]) {}
+
+        pub fn trouble(&mut self) -> Option<(usize, String)> {
+            self.trouble.take()
+        }
+
+        pub fn stop(&mut self) {
+            if let Some(i) = self.run.child.stdin.as_mut() {
+                let _ = i.write_all(b"q").and_then(|_| i.flush());
+            }
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.run.began.elapsed()
+        }
+
+        pub fn finished(&mut self) -> Option<Result<(), String>> {
+            let mut r = self.run.finished(&self.path, "ffmpeg");
+            // Нет звукового сервера — ffmpeg сразу выходит; тогда видео пишется без звука.
+            if matches!(r, Some(Err(_))) && self.on != [false; 2] && self.elapsed() < Duration::from_secs(5) {
+                let bad = if self.on[0] { 0 } else { 1 };
+                self.on = [false; 2];
+                if let Ok(run) = Self::ffmpeg(self.area, &self.path, self.on) {
+                    self.run = run;
+                    self.trouble = Some((bad, "Звук недоступен".into()));
+                    r = None;
+                }
+            }
+            r
+        }
+    }
+
+    pub fn dress(_: &eframe::Frame, _: Pos2, _: egui::Vec2) {}
+
+    /// Красная рамка снаружи области: четыре узких окна. Исчезают вместе с соединением.
+    pub struct Border(#[allow(dead_code)] x11rb::rust_connection::RustConnection);
+
+    impl Border {
+        pub fn new([x, y, w, h]: Area) -> Option<Border> {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, WindowClass};
+            const T: i32 = 3;
+            let (conn, n) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots[n].root;
+            let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0xe51c23);
+            for (x, y, w, h) in [(x - T, y - T, w + 2 * T, T), (x - T, y + h, w + 2 * T, T), (x - T, y, T, h), (x + w, y, T, h)] {
+                let id = conn.generate_id().ok()?;
+                conn.create_window(0, id, root, x as i16, y as i16, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, 0, &aux).ok()?;
+                conn.map_window(id).ok()?;
+            }
+            conn.flush().ok()?;
+            Some(Border(conn))
+        }
+    }
+}
+
+// ---------- macOS ----------
+
+#[cfg(target_os = "macos")]
+mod engine {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    pub const EXT: &str = ".mov";
+    /// screencapture умеет только микрофон.
+    pub const SYSTEM_SOUND: bool = false;
+    pub const LIVE_SOUND: bool = false;
+
+    pub fn check() -> Result<(), String> {
+        Ok(())
+    }
+
+    /// На Mac рамки пока нет.
+    pub struct Border;
+
+    impl Border {
+        pub fn new(_: Area) -> Option<Border> {
+            None
+        }
+    }
+
+    pub struct Rec {
+        run: Outer,
+        path: PathBuf,
+    }
+
+    impl Rec {
+        pub fn start([x, y, w, h]: Area, path: &Path, on: [bool; 2]) -> Result<Rec, String> {
+            let child = Command::new("/usr/sbin/screencapture")
+                .args(on[1].then_some("-g"))
+                .args(["-v", "-C", "-x", &format!("-V{LIMIT}"), &format!("-R{x},{y},{w},{h}")])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("screencapture не запускается: {e}"))?;
+            Ok(Rec { run: Outer { child, began: Instant::now() }, path: path.into() })
+        }
+
+        /// Микрофон выбирается при запуске screencapture.
+        pub fn set_sound(&mut self, _: [bool; 2]) {}
+
+        pub fn trouble(&mut self) -> Option<(usize, String)> {
+            None
+        }
+
+        /// Ctrl+C — обычный способ закончить запись у screencapture.
+        pub fn stop(&mut self) {
+            unsafe {
+                crate::macos::libc_kill(self.run.child.id() as i32, 2);
+            }
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.run.began.elapsed()
+        }
+
+        pub fn finished(&mut self) -> Option<Result<(), String>> {
+            self.run.finished(&self.path, "screencapture")
+        }
+    }
+
+    pub fn dress(_: &eframe::Frame, _: Pos2, _: egui::Vec2) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_place() {
+        let mon = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let at = |x: f32, y: f32, w: f32, h: f32| place(Rect::from_min_size(pos2(x, y), vec2(w, h)), mon, PANEL);
+        assert_eq!(at(100.0, 100.0, 800.0, 400.0), pos2(500.0 - PANEL.x / 2.0, 510.0));
+        assert_eq!(at(0.0, 600.0, 100.0, 470.0), pos2(0.0, 546.0));
+        assert_eq!(at(0.0, 0.0, 1920.0, 1080.0), pos2(960.0 - PANEL.x / 2.0, 1026.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn colors_and_size() {
+        use super::engine::{frame_size, to_nv12};
+        assert_eq!(frame_size(801, 601), (800, 600));
+        let (w, h) = frame_size(7680, 2160);
+        assert!(w == 4096 && h <= 1152 && h % 2 == 0);
+        for (bgra, want) in [([255u8, 255, 255, 0], [235u8, 128, 128]), ([0, 0, 0, 0], [16, 128, 128]), ([0, 0, 255, 0], [63, 102, 240])] {
+            let mut out = [0u8; 6];
+            to_nv12(&bgra.repeat(4), 2, 2, &mut out);
+            for (a, b) in [out[0], out[4], out[5]].iter().zip(want) {
+                assert!(a.abs_diff(b) <= 1, "{out:?} {want:?}");
+            }
+        }
+    }
+}

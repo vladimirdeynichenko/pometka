@@ -35,11 +35,16 @@ const ID_SHOT: usize = 1;
 const ID_EXIT: usize = 2;
 const ID_LAST: usize = 3;
 const ID_SETTINGS: usize = 4;
+const ID_TEXT: usize = 5;
+const ID_RECORD: usize = 6;
+
+/// Аргументы запуска в порядке KEYS.
+const MODES: [&str; 4] = ["", "--last", "--text", "--record"];
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Клавиши снимка и прошлой области: код клавиши | модификаторы << 8; 0 — не назначена.
-static KEYS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+/// Клавиши снимка, прошлой области, текста и видео: код клавиши | модификаторы << 8; 0 — не назначена.
+static KEYS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// Код нажатой нашей клавиши | (номер в KEYS + 1) << 8, пока её не отпустят.
 static ARMED: AtomicU32 = AtomicU32::new(0);
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
@@ -75,11 +80,12 @@ fn pack(h: &Hotkey) -> u32 {
 
 fn load_keys() {
     let s = Settings::load();
-    KEYS[0].store(pack(&s.hotkey), Ordering::Relaxed);
-    KEYS[1].store(pack(&s.repeat), Ordering::Relaxed);
+    for (k, h) in KEYS.iter().zip([&s.hotkey, &s.repeat, &s.text, &s.record]) {
+        k.store(pack(h), Ordering::Relaxed);
+    }
 }
 
-fn launch(delay: bool, last: bool) {
+fn launch(delay: bool, mode: usize) {
     let mut child = CHILD.lock().unwrap();
     // Повторное нажатие, пока окно снимка видно, закрывает его — аварийный выход,
     // если окно поверх всех мониторов перестало отвечать. Если окно уже спрятано
@@ -100,8 +106,8 @@ fn launch(delay: bool, last: bool) {
     } else if delay {
         cmd.args(["--delay", "0.2"]);
     }
-    if last {
-        cmd.arg("--last");
+    if let Some(m) = MODES.get(mode).filter(|m| !m.is_empty()) {
+        cmd.arg(m);
     }
     *child = cmd.spawn().ok();
 }
@@ -190,6 +196,8 @@ unsafe fn show_menu(hwnd: HWND) {
     };
     item(ID_SHOT, "Снимок экрана", &s.hotkey);
     item(ID_LAST, "Снимок прошлой области", &s.repeat);
+    item(ID_TEXT, "Скопировать текст или QR-код", &s.text);
+    item(ID_RECORD, "Записать область на видео", &s.record);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Настройки…"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -204,7 +212,7 @@ unsafe fn show_menu(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SHOT => {
-            launch(false, wp.0 == 1);
+            launch(false, wp.0);
             LRESULT(0)
         }
         WM_RELOAD => {
@@ -214,7 +222,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TRAY => {
             match (lp.0 & 0xffff) as u32 {
-                WM_LBUTTONUP => launch(true, false),
+                WM_LBUTTONUP => launch(true, 0),
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 _ => {}
             }
@@ -222,8 +230,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COMMAND => {
             match wp.0 & 0xffff {
-                ID_SHOT => launch(true, false),
-                ID_LAST => launch(true, true),
+                ID_SHOT => launch(true, 0),
+                ID_LAST => launch(true, 1),
+                ID_TEXT => launch(true, 2),
+                ID_RECORD => launch(true, 3),
                 ID_SETTINGS => {
                     let _ = crate::settings::open_window();
                 }

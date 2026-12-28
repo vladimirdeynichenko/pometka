@@ -146,6 +146,13 @@ pub struct Settings {
     pub name: String,
     pub hotkey: Hotkey,
     pub repeat: Hotkey,
+    pub text: Hotkey,
+    pub record: Hotkey,
+    /// Что слышно в видео: звук компьютера и микрофон.
+    pub sound: bool,
+    pub mic: bool,
+    /// Папка видео; пусто — «Видео/Screencasts».
+    pub video_folder: String,
     /// После выбора области сразу включать последний инструмент рисования.
     pub last_tool: bool,
 }
@@ -158,6 +165,11 @@ impl Default for Settings {
             name: DEFAULT_NAME.into(),
             hotkey: if mac { Hotkey::new(true, true, "2") } else { Hotkey::new(false, false, "PrintScreen") },
             repeat: if mac { Hotkey::new(true, true, "1") } else { Hotkey::new(false, true, "PrintScreen") },
+            text: if mac { Hotkey::new(true, true, "7") } else { Hotkey { ctrl: true, ..Hotkey::new(false, true, "PrintScreen") } },
+            record: if mac { Hotkey::new(true, true, "8") } else { Hotkey { ctrl: true, alt: true, ..Hotkey::new(false, false, "PrintScreen") } },
+            sound: !cfg!(target_os = "macos"),
+            mic: false,
+            video_folder: String::new(),
             last_tool: false,
         }
     }
@@ -168,13 +180,26 @@ impl Settings {
         let m = read("settings.ini");
         let d = Settings::default();
         let key = |k: &str, def: Hotkey| m.get(k).and_then(|v| Hotkey::parse(v)).unwrap_or(def);
-        Settings {
+        let mut s = Settings {
             folder: m.get("folder").cloned().unwrap_or_default(),
             name: m.get("name").filter(|n| file_name(n).is_some()).cloned().unwrap_or(d.name),
             hotkey: key("hotkey", d.hotkey),
             repeat: key("repeat", d.repeat),
+            text: key("text", d.text),
+            record: key("record", d.record),
+            sound: m.get("sound").map_or(d.sound, |v| v == "1"),
+            mic: m.get("mic").is_some_and(|v| v == "1"),
+            video_folder: m.get("video_folder").cloned().unwrap_or_default(),
             last_tool: m.get("last_tool").is_some_and(|v| v == "1"),
+        };
+        // Клавиши новых функций не отбирают то, что назначено в прежней версии.
+        if !m.contains_key("text") && (s.text == s.hotkey || s.text == s.repeat) {
+            s.text = Hotkey::default();
         }
+        if !m.contains_key("record") && [&s.hotkey, &s.repeat, &s.text].contains(&&s.record) {
+            s.record = Hotkey::default();
+        }
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -185,6 +210,11 @@ impl Settings {
                 ("name", self.name.trim().to_string()),
                 ("hotkey", self.hotkey.store()),
                 ("repeat", self.repeat.store()),
+                ("text", self.text.store()),
+                ("record", self.record.store()),
+                ("sound", (self.sound as u8).to_string()),
+                ("mic", (self.mic as u8).to_string()),
+                ("video_folder", self.video_folder.trim().to_string()),
                 ("last_tool", (self.last_tool as u8).to_string()),
             ],
         )
@@ -197,17 +227,26 @@ impl Settings {
         }
     }
 
+    pub fn video_folder(&self) -> PathBuf {
+        match self.video_folder.trim() {
+            "" => crate::capture::videos_dir().join("Screencasts"),
+            f => PathBuf::from(f),
+        }
+    }
+
     fn problem(&self) -> Option<String> {
         if file_name(&self.name).is_none() {
             return Some("В имени файла ошибка: проверьте знаки после %".into());
         }
-        if !self.folder.trim().is_empty() && !PathBuf::from(self.folder.trim()).is_absolute() {
+        if [&self.folder, &self.video_folder].iter().any(|f| !f.trim().is_empty() && !PathBuf::from(f.trim()).is_absolute()) {
             return Some("Укажите полный путь к папке".into());
         }
-        if let Some(p) = self.hotkey.problem().or(self.repeat.problem()) {
+        let keys = [&self.hotkey, &self.repeat, &self.text, &self.record];
+        if let Some(p) = keys.iter().find_map(|k| k.problem()) {
             return Some(p.into());
         }
-        (self.hotkey.is_set() && self.hotkey == self.repeat).then(|| "Для снимка и повтора нужны разные клавиши".into())
+        let twice = (1..keys.len()).any(|i| keys[i].is_set() && keys[..i].contains(&keys[i]));
+        twice.then(|| "Одно сочетание назначено дважды: нужны разные клавиши".into())
     }
 }
 
@@ -315,7 +354,25 @@ fn note(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).color(Color32::from_gray(160)))
 }
 
-fn hotkey_row(ui: &mut egui::Ui, id: &str, h: &mut Hotkey) {
+fn folder_row(ui: &mut egui::Ui, value: &mut String, now: PathBuf, default: PathBuf) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        ui.add(egui::TextEdit::singleline(value).hint_text(default.display().to_string()).desired_width(460.0));
+        if action_button(ui, Action::Open, false, true, "Выбрать папку") {
+            let mut dlg = rfd::FileDialog::new();
+            if now.exists() {
+                dlg = dlg.set_directory(now);
+            }
+            if let Some(p) = dlg.pick_folder() {
+                *value = p.display().to_string();
+            }
+        }
+    });
+}
+
+fn hotkey_row(ui: &mut egui::Ui, label: &str, h: &mut Hotkey) {
+    let id = label;
+    ui.label(label);
     ui.horizontal(|ui| {
         let mac = cfg!(target_os = "macos");
         ui.add_enabled_ui(h.is_set(), |ui| {
@@ -363,27 +420,27 @@ impl eframe::App for Window {
             ui.spacing_mut().item_spacing.y = 7.0;
             let s = &mut self.s;
 
-            ui.strong("Куда сохранять по Ctrl+S");
-            ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
-                let hint = Settings::default().folder().display().to_string();
-                ui.add(egui::TextEdit::singleline(&mut s.folder).hint_text(hint).desired_width(420.0));
-                if action_button(ui, Action::Open, false, true, "Выбрать папку") {
-                    let mut dlg = rfd::FileDialog::new();
-                    if s.folder().exists() {
-                        dlg = dlg.set_directory(s.folder());
-                    }
-                    if let Some(p) = dlg.pick_folder() {
-                        s.folder = p.display().to_string();
-                    }
-                }
-            });
-            ui.add_space(8.0);
+            ui.strong("Папка снимков (Ctrl+S)");
+            let now = s.folder();
+            folder_row(ui, &mut s.folder, now, Settings::default().folder());
+            ui.add_space(4.0);
 
-            ui.strong("Имя файла");
+            ui.strong("Папка видео");
+            let now = s.video_folder();
+            folder_row(ui, &mut s.video_folder, now, Settings::default().video_folder());
+            ui.horizontal(|ui| {
+                ui.label("Записывать");
+                if !cfg!(target_os = "macos") {
+                    ui.checkbox(&mut s.sound, "звук компьютера");
+                }
+                ui.checkbox(&mut s.mic, "микрофон");
+            });
+            ui.add_space(4.0);
+
+            ui.strong("Имя файла снимка");
             ui.horizontal(|ui| {
                 ui.set_min_height(28.0);
-                ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(420.0));
+                ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(460.0));
                 if action_button(ui, Action::Undo, false, s.name != DEFAULT_NAME, "Вернуть имя по умолчанию") {
                     s.name = DEFAULT_NAME.into();
                 }
@@ -399,14 +456,16 @@ impl eframe::App for Window {
             let wayland = crate::linux::is_wayland();
             #[cfg(not(target_os = "linux"))]
             let wayland = false;
+            ui.strong("Горячие клавиши");
             if wayland {
-                ui.strong("Горячие клавиши");
-                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — команда «pometka», прошлая область — «pometka --last».");
+                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — «pometka», прошлая область — «pometka --last», текст — «pometka --text».");
             } else {
-                ui.strong("Снимок экрана");
-                hotkey_row(ui, "hk_shot", &mut s.hotkey);
-                ui.strong("Снимок прошлой области");
-                hotkey_row(ui, "hk_last", &mut s.repeat);
+                egui::Grid::new("keys").num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| {
+                    for (label, h) in [("Снимок", &mut s.hotkey), ("Прошлая область", &mut s.repeat), ("Текст и QR", &mut s.text), ("Видео", &mut s.record)] {
+                        hotkey_row(ui, label, h);
+                        ui.end_row();
+                    }
+                });
             }
             ui.add_space(8.0);
 

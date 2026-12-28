@@ -250,23 +250,40 @@ pub fn show_window(_hwnd: isize) {}
 /// Папка «Изображения» пользователя (с учётом переноса в OneDrive).
 pub fn pictures_dir() -> std::path::PathBuf {
     #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Com::CoTaskMemFree;
-        use windows::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
-        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) {
-            let s = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as *const _));
-            if !s.is_empty() {
-                return s.into();
-            }
-        }
-    }
+    let own = known_folder(&windows::Win32::UI::Shell::FOLDERID_Pictures);
     #[cfg(target_os = "linux")]
-    if let Some(p) = crate::linux::pictures_dir() {
-        return p;
+    let own = crate::linux::user_dir("XDG_PICTURES_DIR");
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let own = None;
+    own.unwrap_or_else(|| home_dir("Pictures"))
+}
+
+/// Папка «Видео» пользователя (на Mac — «Фильмы»).
+pub fn videos_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let own = known_folder(&windows::Win32::UI::Shell::FOLDERID_Videos);
+    #[cfg(target_os = "linux")]
+    let own = crate::linux::user_dir("XDG_VIDEOS_DIR");
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let own = None;
+    own.unwrap_or_else(|| home_dir(if cfg!(target_os = "macos") { "Movies" } else { "Videos" }))
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        (!s.is_empty()).then(|| s.into())
     }
+}
+
+fn home_dir(name: &str) -> std::path::PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| std::path::PathBuf::from(h).join("Pictures"))
+        .map(|h| std::path::PathBuf::from(h).join(name))
         .unwrap_or_else(|| ".".into())
 }

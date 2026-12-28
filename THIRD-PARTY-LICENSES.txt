@@ -5,16 +5,16 @@ Pometka © 2026 Vladimir Deynichenko, MPL-2.0 (см. LICENSE).
 В программу входят следующие библиотеки, каждая под своей лицензией.
 The program includes the following libraries, each under its own license.
 
-* MIT License (331)
+* MIT License (337)
 * Unicode License v3 (19)
 * Apache License 2.0 (13)
+* ISC License (3)
 * Mozilla Public License 2.0 (3)
 * BSD 3-Clause "New" or "Revised" License (2)
 * Boost Software License 1.0 (2)
-* ISC License (2)
+* zlib License (2)
 * BSD 2-Clause "Simplified" License (1)
 * SIL Open Font License 1.1 (1)
-* zlib License (1)
 
 ------------------------------------------------------------------------------
 Apache License 2.0 — moxcms 0.8.2, pxfm 0.2.2
@@ -1051,6 +1051,31 @@ THIS SOFTWARE.
 
 
 ------------------------------------------------------------------------------
+ISC License — rqrr 0.11.0
+------------------------------------------------------------------------------
+
+quirc -- QR-code recognition library
+Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>
+
+ISC License
+===========
+
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted, provided that the
+above copyright notice and this permission notice appear in all
+copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+
+------------------------------------------------------------------------------
 MIT License — uds_windows 1.2.1
 ------------------------------------------------------------------------------
 
@@ -1343,7 +1368,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
-MIT License — bitflags 1.3.2, bitflags 2.13.2, log 0.4.35, num-traits 0.2.19
+MIT License — bitflags 1.3.2, bitflags 2.13.2, log 0.4.35, num-traits 0.2.19, regex-lite 0.1.9
 ------------------------------------------------------------------------------
 
 Copyright (c) 2014 The Rust Project Developers
@@ -3211,6 +3236,32 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
+MIT License — rqrr 0.11.0
+------------------------------------------------------------------------------
+
+Copyright 2019 Moritz Wanzenböck <moritz@wanzenbug.xyz>
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject
+to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+------------------------------------------------------------------------------
 MIT License — as-raw-xcb-connection 1.0.1
 ------------------------------------------------------------------------------
 
@@ -3439,6 +3490,32 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+
+------------------------------------------------------------------------------
+MIT License — lru 0.18.5
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2016 Jerome Froelich
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 MIT License — field-offset 0.3.7
@@ -4468,6 +4545,33 @@ THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
+MIT License — g2gen 1.2.3, g2p 1.2.3, g2poly 1.2.3
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+Copyright (c) 2018 Moritz 'WanzenBug' Wanzenböck
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+
+------------------------------------------------------------------------------
 MIT License — generic-array 0.14.7
 ------------------------------------------------------------------------------
 
@@ -4928,7 +5032,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 
 ------------------------------------------------------------------------------
-Mozilla Public License 2.0 — pometka 0.4.0, pometka 0.4.0
+Mozilla Public License 2.0 — pometka 0.5.0, pometka 0.5.0
 ------------------------------------------------------------------------------
 
 Mozilla Public License Version 2.0
@@ -5502,7 +5606,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 
 ------------------------------------------------------------------------------
-zlib License — foldhash 0.1.5
+zlib License — foldhash 0.1.5, foldhash 0.2.0
 ------------------------------------------------------------------------------
 
 Copyright (c) 2024 Orson Peters

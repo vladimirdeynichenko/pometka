@@ -43,6 +43,7 @@ detail = overlay.crop((0, 0, 2000, 1250))
 magnifier = Image.open(os.path.join(RAW, "magnifier.png")).crop((160, 420, 1760, 1420))
 edit = Image.open(os.path.join(RAW, "edit.png")).crop((80, 80, 1960, 1400))
 settings = Image.open(os.path.join(RAW, "settings.png"))
+private = Image.open(os.path.join(RAW, "private.png")).crop((1200, 40, 2320, 900))
 for name, img, width in [
     ("overlay", overlay, 1600),
     ("detail", detail, 1600),
@@ -50,6 +51,7 @@ for name, img, width in [
     ("magnifier", magnifier, 1600),
     ("edit", edit, 1600),
     ("settings", settings, settings.width),
+    ("private", private, 1120),
 ]:
     out = os.path.join(OUT, name + ".webp")
     framed(img, width=width).save(out, "WEBP", quality=88, method=6)

@@ -6,6 +6,8 @@
     <string>Pometka</string>
     <key>CFBundleDisplayName</key>
     <string>Pometka</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Pometka записывает голос вместе с видео, если вы включили микрофон.</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.vladimirdeynichenko.pometka</string>
     <key>CFBundleExecutable</key>

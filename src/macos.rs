@@ -172,7 +172,7 @@ fn tray_running() -> bool {
 
 extern "C" {
     #[link_name = "kill"]
-    fn libc_kill(pid: i32, sig: i32) -> i32;
+    pub fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 /// Программу открыли из Finder, Launchpad или Dock (без аргументов): если значок
@@ -273,12 +273,14 @@ struct Tray {
     settings: Settings,
     hotkey_id: Option<u32>,
     repeat_id: Option<u32>,
+    text_id: Option<u32>,
+    record_id: Option<u32>,
     _hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
     child: Option<std::process::Child>,
 }
 
 impl Tray {
-    fn launch(&mut self, delay: bool, last: bool) {
+    fn launch(&mut self, delay: bool, arg: &str) {
         if let Some(c) = self.child.as_mut() {
             if matches!(c.try_wait(), Ok(None)) {
                 return; // снимок уже открыт
@@ -293,24 +295,28 @@ impl Tray {
             // Из меню: дать меню закрыться, чтобы оно не попало в снимок.
             cmd.args(["--delay", "0.3"]);
         }
-        if last {
-            cmd.arg("--last");
+        if !arg.is_empty() {
+            cmd.arg(arg);
         }
         self.child = cmd.spawn().ok();
     }
 
     fn poll(&mut self, el: &winit::event_loop::ActiveEventLoop) {
         while let Ok(e) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
-            let last = Some(e.id) == self.repeat_id;
-            if (last || Some(e.id) == self.hotkey_id) && e.state == global_hotkey::HotKeyState::Pressed {
-                self.launch(false, last);
+            let keys = [(self.hotkey_id, ""), (self.repeat_id, "--last"), (self.text_id, "--text"), (self.record_id, "--record")];
+            if let (Some((_, arg)), global_hotkey::HotKeyState::Pressed) = (keys.into_iter().find(|(id, _)| *id == Some(e.id)), e.state) {
+                self.launch(false, arg);
             }
         }
         while let Ok(e) = tray_icon::menu::MenuEvent::receiver().try_recv() {
             if e.id == self.shot_id {
-                self.launch(true, false);
+                self.launch(true, "");
             } else if e.id == self.last_id {
-                self.launch(true, true);
+                self.launch(true, "--last");
+            } else if e.id == "text" {
+                self.launch(true, "--text");
+            } else if e.id == "record" {
+                self.launch(true, "--record");
             } else if e.id == self.settings_id {
                 let _ = crate::settings::open_window();
             } else if e.id == *self.auto_item.id() {
@@ -347,9 +353,11 @@ fn build_icon(t: &Tray) -> Option<tray_icon::TrayIcon> {
     let title = |text: &str, h: &Hotkey| if h.is_set() { format!("{text}   {}", h.label()) } else { text.to_string() };
     let shot = MenuItem::with_id(t.shot_id.clone(), title("Снимок экрана", &t.settings.hotkey), true, None);
     let last = MenuItem::with_id(t.last_id.clone(), title("Снимок прошлой области", &t.settings.repeat), true, None);
+    let text = MenuItem::with_id("text", title("Скопировать текст или QR-код", &t.settings.text), true, None);
+    let record = MenuItem::with_id("record", title("Записать область на видео", &t.settings.record), true, None);
     let set = MenuItem::with_id(t.settings_id.clone(), "Настройки…", true, None);
     let quit = MenuItem::with_id(t.quit_id.clone(), "Выход", true, None);
-    let _ = menu.append_items(&[&shot, &last, &PredefinedMenuItem::separator(), &set, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[&shot, &last, &text, &record, &PredefinedMenuItem::separator(), &set, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
     let n = 44;
     let icon = tray_icon::Icon::from_rgba(crate::icon::render(n), n as u32, n as u32).ok()?;
     tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(title("Pometka", &t.settings.hotkey)).with_icon(icon).build().ok()
@@ -378,6 +386,7 @@ pub fn run() -> Result<(), String> {
         Some(key.id())
     };
     let (hotkey_id, repeat_id) = (register(&settings.hotkey), register(&settings.repeat));
+    let (text_id, record_id) = (register(&settings.text), register(&settings.record));
     let mut tray = Tray {
         _icon: None,
         shot_id: tray_icon::menu::MenuId::new("shot"),
@@ -388,6 +397,8 @@ pub fn run() -> Result<(), String> {
         settings,
         hotkey_id,
         repeat_id,
+        text_id,
+        record_id,
         _hotkeys: manager,
         child: None,
     };

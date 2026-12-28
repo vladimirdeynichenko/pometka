@@ -10,7 +10,7 @@
 //! `tool=Arrow`, `color=#ff0000`, `size=l`, `fill=1`, `drag=x,y,x,y[,x,y…]`, `click=x,y`,
 //! `type=текст` (`\n` — перевод строки), `undo`, `redo`, `copy`, `checkclip`, `save=путь`,
 //! `dblclick=x,y`, `press=…`/`release`, `hover=x,y` (лупа), `pick` (пипетка), `last` (прошлая область),
-//! `togglefill`, `key=Home` (клавиша в наборе текста),
+//! `text` (распознать), `hide` (скрыть личное), `record` (видео), `cliptext`, `togglefill`, `key=Home` (клавиша в наборе текста),
 //! `zoom=1` (1:1 в физ. пикселях) / `zoom=fit`, `wait=сек`, `shot` (кадр своего окна).
 
 use std::collections::VecDeque;
@@ -68,6 +68,10 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         sc.shooting = false;
         return;
     }
+    if app.busy() {
+        return;
+    }
+    let sc = app.script.as_mut().unwrap();
     if sc.shooting || sc.until.is_some_and(|t| Instant::now() < t) {
         return;
     }
@@ -110,6 +114,13 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         "togglefill" => app.toggle_fill(),
         "last" => app.use_last_area(),
         "pick" => app.pick_color(),
+        "text" => app.read_text(),
+        "hide" => app.hide_private(),
+        "record" => app.record(),
+        "cliptext" => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(t) => eprintln!("script: в буфере текст: {t}"),
+            Err(e) => eprintln!("script: в буфере нет текста: {e}"),
+        },
         "hover" | "press" | "dblclick" => {
             let n = nums(&v);
             if n.len() >= 2 {

@@ -11,12 +11,22 @@ Terminal=false
 Categories=Graphics;Utility;
 Keywords=screenshot;annotate;capture;скриншот;снимок;
 StartupWMClass=pometka
-Actions=Last;Open;Settings;
+Actions=Last;Text;Record;Open;Settings;
 
 [Desktop Action Last]
 Name=Capture last area
 Name[ru]=Снимок прошлой области
 Exec=pometka --last
+
+[Desktop Action Text]
+Name=Copy text or QR code
+Name[ru]=Скопировать текст или QR-код
+Exec=pometka --text
+
+[Desktop Action Record]
+Name=Record an area
+Name[ru]=Записать область на видео
+Exec=pometka --record
 
 [Desktop Action Settings]
 Name=Settings

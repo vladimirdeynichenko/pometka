@@ -1,6 +1,6 @@
 [package]
 name = "pometka"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Screenshot tool for Windows, macOS and Linux with region selection and annotations"
 license = "MPL-2.0"
@@ -20,6 +20,8 @@ pico-args = "0.5"
 raw-window-handle = "0.6"
 
 arboard = "3"
+rqrr = { version = "0.11.0", default-features = false }
+regex-lite = "0.1.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", features = ["wayland-data-control"] }
@@ -40,8 +42,19 @@ rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
@@ -64,3 +77,6 @@ opt-level = 3
 [build-dependencies]
 embed-resource = "3"
 tiny-skia = "0.11"
+
+[dev-dependencies]
+qrcode = { version = "0.15.0", default-features = false }

@@ -22,7 +22,25 @@ use crate::settings::{self, Remembered, Settings};
 
 pub const FONT_FAMILY: &str = "annot";
 
+/// Что сделать с выбранной областью.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Goal {
+    /// Снимок с пометками.
+    Shot,
+    /// Сразу распознать текст и QR-коды и положить их в буфер.
+    Text,
+    /// Сразу начать запись видео.
+    Record,
+}
+
+/// Ответ распознавания из отдельного потока.
+enum Found {
+    Text(Result<String, String>),
+    Private(Result<Vec<Rect>, String>),
+}
+
 pub struct Options {
+    pub goal: Goal,
     /// Шаблон имени из командной строки (формат chrono); None — папка и имя из настроек.
     pub output: Option<String>,
     /// Сразу выделить прошлую область.
@@ -145,6 +163,10 @@ pub struct App {
     view: (Pos2, f32),
 
     toast: Option<(String, Instant)>,
+    /// Идёт распознавание.
+    reading: Option<std::sync::mpsc::Receiver<Found>>,
+    /// Дело сделано: показать сообщение и закрыться в этот момент.
+    close_at: Option<Instant>,
     opts: Options,
     res: f32,
     pub script: Option<Script>,
@@ -223,6 +245,8 @@ impl App {
             pan: Vec2::ZERO,
             view: (Pos2::ZERO, 1.0),
             toast: None,
+            reading: None,
+            close_at: None,
             opts,
             res: 1.0,
             script,
@@ -230,6 +254,9 @@ impl App {
         app.reset_res();
         if app.overlay.is_none() {
             app.set_tool(app.last_tool);
+            if app.opts.goal == Goal::Text {
+                app.read_text();
+            }
         } else if app.opts.last {
             app.use_last_area();
         }
@@ -259,6 +286,7 @@ impl App {
         self.text = None;
         self.selected = None;
         self.hidden = None;
+        self.reading = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
         self.dirty = true;
@@ -408,6 +436,11 @@ impl App {
 
     /// Область выбрана: дальше можно двигать её или сразу рисовать.
     fn area_picked(&mut self) {
+        match self.opts.goal {
+            Goal::Shot => {}
+            Goal::Text => return self.read_text(),
+            Goal::Record => return self.record(),
+        }
         let t = if self.settings.last_tool { self.last_tool } else { Tool::Select };
         self.set_tool(t);
     }
@@ -417,13 +450,136 @@ impl App {
         let Some(c) = self.hover.and_then(|p| self.pixel(p)) else { return };
         self.set_color(c, false);
         let hex = hex(c);
-        #[cfg(target_os = "linux")]
-        let res = crate::linux::spawn_text_holder(&hex);
-        #[cfg(not(target_os = "linux"))]
-        let res = arboard::Clipboard::new().and_then(|mut b| b.set_text(hex.clone())).map_err(|e| e.to_string());
-        match res {
+        match copy_text(&hex) {
             Ok(()) => self.toast(format!("Цвет {hex} скопирован и выбран для пометок")),
             Err(e) => self.toast(format!("Цвет {hex} выбран, но не скопирован: {e}")),
+        }
+    }
+
+    // ---------- Текст, личные данные, видео ----------
+
+    /// Выбранная область без стрелок и подписей, но с размытием и пикселями:
+    /// скрытое не должно попасть в распознанный текст.
+    fn plain_area(&mut self) -> image::RgbaImage {
+        self.commit_text();
+        let cover: Vec<Annotation> = self.st.anns.iter().filter(|a| matches!(a.shape, Shape::Blur { .. } | Shape::Pixelate { .. })).cloned().collect();
+        if cover.is_empty() {
+            return model::pixmap_to_rgba(&self.base, self.st.crop);
+        }
+        model::pixmap_to_rgba(&model::compose(&self.base, &cover, None), self.st.crop)
+    }
+
+    /// Распознавание идёт в отдельном потоке, чтобы окно не замирало.
+    fn recognize(&mut self, f: impl FnOnce(image::RgbaImage) -> Found + Send + 'static) {
+        if self.reading.is_some() {
+            return;
+        }
+        let img = self.plain_area();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f(img));
+        });
+        self.reading = Some(rx);
+        self.toast("Распознаю текст…");
+    }
+
+    /// Текст и QR-коды из области — в буфер обмена.
+    pub fn read_text(&mut self) {
+        if self.overlay.is_some() && self.st.crop.is_none() {
+            self.opts.goal = Goal::Text;
+            return;
+        }
+        self.recognize(|img| Found::Text(crate::ocr::read_text(&img)));
+    }
+
+    /// Найти личные данные и закрыть их пикселями.
+    pub fn hide_private(&mut self) {
+        if self.overlay.is_some() && self.st.crop.is_none() {
+            self.toast("Сначала выделите область");
+            return;
+        }
+        self.recognize(|img| Found::Private(crate::ocr::find_private(&img)));
+    }
+
+    /// Записать область на видео: пишет отдельный процесс, это окно закрывается.
+    pub fn record(&mut self) {
+        let Some(ov) = &self.overlay else { return };
+        let Some(c) = self.st.crop else {
+            self.opts.goal = Goal::Record;
+            return;
+        };
+        let m = ov.monitor_at(c.center()).unwrap_or(Rect::from_min_size(Pos2::ZERO, self.image_size()));
+        // На Mac окна и запись считают в пунктах, снимок — в пикселях.
+        #[cfg(target_os = "macos")]
+        let k = crate::macos::overlay_points(ov.size.0, ov.size.1, ov.origin).0 / ov.size.0 as f32;
+        #[cfg(not(target_os = "macos"))]
+        let k = 1.0;
+        let desk = |r: Rect| {
+            let at = |v: f32, o: i32| (v * k).round() as i32 + o;
+            [at(r.min.x, ov.origin.0), at(r.min.y, ov.origin.1), (r.width() * k).round() as i32, (r.height() * k).round() as i32]
+        };
+        match crate::record::spawn(desk(c), desk(m)) {
+            Ok(()) => {
+                self.remember_area();
+                self.overlay_hide();
+                // Спрятанное окно кадров больше не получает — выйти сразу.
+                std::process::exit(0);
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    fn poll_found(&mut self, ctx: &egui::Context) {
+        if self.close_at.is_some_and(|t| Instant::now() >= t) {
+            self.close_at = None;
+            self.finish(ctx);
+        }
+        let Some(rx) = &self.reading else { return };
+        let found = match rx.try_recv() {
+            Ok(f) => f,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Сообщение «Распознаю…» держится, пока идёт работа.
+                if let Some(t) = self.toast.as_mut() {
+                    t.1 = Instant::now();
+                }
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Found::Text(Err("Распознавание прервалось".into())),
+        };
+        self.reading = None;
+        match found {
+            Found::Text(Err(e)) | Found::Private(Err(e)) => self.toast(e),
+            Found::Text(Ok(t)) if t.is_empty() => self.toast("Текст и QR-коды не найдены"),
+            Found::Text(Ok(t)) => match copy_text(&t) {
+                Ok(()) => {
+                    self.toast(format!("Текст скопирован: {}", brief(&t)));
+                    if self.opts.early_exit {
+                        self.remember_area();
+                        self.close_at = Some(Instant::now() + Duration::from_millis(1200));
+                    }
+                }
+                Err(e) => self.toast(format!("Текст распознан, но не скопирован: {e}")),
+            },
+            Found::Private(Ok(v)) if v.is_empty() => self.toast("Почта, телефоны, карты и ключи не найдены. Проверьте снимок сами"),
+            Found::Private(Ok(v)) => {
+                let off = self.st.crop.map_or(Vec2::ZERO, |c| c.min.to_vec2());
+                let n = v.len();
+                self.push_undo();
+                for r in v {
+                    let r = r.translate(off);
+                    let mut a = self.annotation(Shape::Pixelate { a: r.min, b: r.max });
+                    // Крупные клетки: по мелким текст можно восстановить.
+                    a.font_px = a.font_px.max(r.height() * 1.2);
+                    self.st.anns.push(a);
+                }
+                self.dirty = true;
+                self.toast(format!("Скрыто мест: {n}. Проверьте снимок: найтись могло не всё"));
+            }
         }
     }
 
@@ -1226,6 +1382,15 @@ impl App {
         if act(Modifiers::NONE, Key::K) {
             self.pick_color();
         }
+        if act(Modifiers::NONE, Key::O) {
+            self.read_text();
+        }
+        if act(Modifiers::NONE, Key::H) {
+            self.hide_private();
+        }
+        if self.overlay.is_some() && act(Modifiers::NONE, Key::V) {
+            self.record();
+        }
         for (k, s) in [(Key::Num1, Size::Small), (Key::Num2, Size::Medium), (Key::Num3, Size::Large)] {
             if act(Modifiers::NONE, k) {
                 self.set_size(s);
@@ -1412,7 +1577,11 @@ impl App {
                 let sm = Rect::from_min_max(to_screen(m.min), to_screen(m.max));
                 painter.rect_stroke(sm.shrink(1.0), 0.0f32, Stroke::new(2.0f32, Color32::from_rgb(80, 160, 255)));
                 let last = if self.has_area { "  ·  L — прошлая область" } else { "" };
-                let hint = format!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  Esc — выход");
+                let hint = match self.opts.goal {
+                    Goal::Shot => format!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  O — текст  ·  V — видео  ·  Esc — выход"),
+                    Goal::Text => format!("Выделите текст или QR-код: он сразу попадёт в буфер обмена{last}  ·  Esc — выход"),
+                    Goal::Record => format!("Выделите область для видео до {} секунд, потом выберите звук и нажмите «Начать»{last}  ·  Esc — выход", crate::record::LIMIT),
+                };
                 let g = painter.layout_no_wrap(hint, FontId::proportional(16.0), Color32::WHITE);
                 let r = Rect::from_center_size(sm.center(), g.size() + vec2(24.0, 16.0));
                 painter.rect_filled(r, 8.0f32, Color32::from_black_alpha(190));
@@ -1553,6 +1722,17 @@ impl App {
             self.redo();
         }
         ui.separator();
+        let free = !self.busy();
+        if action_button(ui, Action::Text, false, free, "Скопировать текст и QR-коды из области — O") {
+            self.read_text();
+        }
+        if action_button(ui, Action::Hide, false, free, "Скрыть почту, телефоны, карты и ключи — H") {
+            self.hide_private();
+        }
+        if self.overlay.is_some() && action_button(ui, Action::Record, false, true, &format!("Записать область на видео, до {} секунд — V", crate::record::LIMIT)) {
+            self.record();
+        }
+        ui.separator();
         if action_button(ui, Action::Copy, false, true, "Копировать — Ctrl+C, Enter копирует и закрывает") {
             self.ui_copy(ctx, false);
         }
@@ -1595,7 +1775,7 @@ impl App {
 
         // Строка стиля и действий: под выделением, иначе над ним, иначе внутри снизу.
         let max_w = sm.width();
-        let ssz = size_of("ov_style", vec2(max_w.min(820.0), 40.0));
+        let ssz = size_of("ov_style", vec2(max_w.min(920.0), 40.0));
         let mut sp = pos2(sc.center().x - ssz.x / 2.0, sc.max.y + gap);
         if sp.y + ssz.y > sm.max.y {
             sp.y = if sc.min.y - gap - ssz.y >= sm.min.y { sc.min.y - gap - ssz.y } else { sc.max.y - gap - ssz.y };
@@ -1655,7 +1835,9 @@ impl App {
 
     fn toolbar(&mut self, ctx: &egui::Context) {
         if self.overlay.is_some() {
-            self.overlay_toolbar(ctx);
+            if self.opts.goal == Goal::Shot {
+                self.overlay_toolbar(ctx);
+            }
             self.toast_area(ctx);
             return;
         }
@@ -1681,7 +1863,8 @@ impl App {
 
     fn toast_area(&mut self, ctx: &egui::Context) {
         if let Some((msg, t)) = &self.toast {
-            if t.elapsed() < Duration::from_millis(2500) {
+            // Длинные сообщения висят дольше, чтобы их успели прочитать.
+            if t.elapsed() < Duration::from_millis((msg.chars().count() as u64 * 70).max(2500)) {
                 let area = egui::Area::new("toast".into()).interactable(false).order(egui::Order::Tooltip);
                 let area = match self.overlay.as_ref().and_then(|o| o.monitor_at(o.cursor)) {
                     Some(m) => {
@@ -1691,7 +1874,15 @@ impl App {
                     None => area.anchor(Align2::CENTER_BOTTOM, vec2(0.0, -64.0)),
                 };
                 area.show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(msg.as_str()));
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        // Короткое — одной строкой, длинное — шириной в абзац.
+                        if msg.chars().count() > 90 {
+                            ui.set_width(560.0);
+                            ui.label(msg.as_str());
+                        } else {
+                            ui.add(egui::Label::new(msg.as_str()).extend());
+                        }
+                    });
                 });
                 ctx.request_repaint_after(Duration::from_millis(200));
             } else {
@@ -1724,6 +1915,7 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "linux")]
         self.poll_save(ctx);
+        self.poll_found(ctx);
         crate::script::tick(self, ctx);
         self.handle_keys(ctx);
         self.update_texture(ctx);
@@ -1746,6 +1938,23 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
         RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as isize),
         _ => None,
     }
+}
+
+fn copy_text(s: &str) -> Result<(), String> {
+    // Проверка без замены того, что лежит в буфере обмена.
+    if let Some(p) = std::env::var_os("POMETKA_CLIP_FILE") {
+        return std::fs::write(p, s).map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "linux")]
+    return crate::linux::spawn_text_holder(s);
+    #[cfg(not(target_os = "linux"))]
+    arboard::Clipboard::new().and_then(|mut b| b.set_text(s)).map_err(|e| e.to_string())
+}
+
+/// Начало текста для сообщения.
+fn brief(s: &str) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= 60 { one } else { one.chars().take(60).collect::<String>() + "…" }
 }
 
 fn hex(c: Color32) -> String {

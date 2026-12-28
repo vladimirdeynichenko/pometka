@@ -28,6 +28,35 @@ and ships as a single file with no browser engine and no background services.
   <img src="docs/screenshots/detail.webp" alt="Pometka: a selected area with annotations and toolbars" width="100%">
 </p>
 
+## New in 0.6.0
+
+### Text from the screen, straight to the clipboard
+Press **Ctrl+Shift+Print Screen** (**⌘⇧7** on a Mac), select an area, and its text is copied. It works with pictures,
+videos, error windows — anything you cannot select with the mouse. During a normal capture press **O**.
+- Russian and English are read together; lines and column gaps are kept.
+- A **QR code** in the area is read too, and its content is added to the text. Links are never opened by themselves.
+- The operating system does the recognition offline: the picture never leaves your computer.
+
+### Hide personal data
+Press **H** or the crossed-out eye button: Pometka finds emails, phone numbers, card numbers, passwords and keys
+and covers them with large pixels. Ctrl+Z brings everything back in one step.
+Recognition can miss something, so look the picture over before you send it.
+
+<p align="center">
+  <img src="docs/screenshots/private.webp" alt="Email, phone, card number, password and keys covered with pixels" width="80%">
+</p>
+
+### Record an area
+Press **Ctrl+Alt+Print Screen** (**⌘⇧8** on a Mac), select an area, and a small panel appears. Choose the sound and press **Начать** (Start):
+Pometka records up to 60 seconds, cursor included. The panel then shows the time, stop and cancel. The same hotkey also starts and stops it.
+On Windows and Linux a red frame marks the recorded area.
+
+**Sound** has two buttons on the same panel, to be set before you start: the speaker is what the computer plays, the microphone is your voice.
+On Windows you can also switch them while recording. A Mac records the microphone only.
+The choice is remembered, and the same switches are in the settings. When the microphone is off, Pometka does not open it.
+
+Videos go to Videos/Screencasts or a folder from the settings, as MP4 (MOV on a Mac).
+
 ## New in 0.5.0
 
 ### Magnifier and color picker
@@ -83,6 +112,8 @@ Pometka remembers the color, highlighter color, size and fill by itself, and the
 - **Select an area with the mouse.** A click selects the monitor under the cursor, Ctrl+A selects all screens.
   A magnifier at the cursor shows exact edges, coordinates and the pixel color.
 - **Repeat the last area** with Shift+Print Screen (⌘⇧1 on a Mac) or the L key while selecting.
+- **Text and QR codes** from an area: Ctrl+Shift+Print Screen (⌘⇧7 on a Mac) or the O key.
+- **Video of an area**, up to 60 seconds: Ctrl+Alt+Print Screen (⌘⇧8 on a Mac) or the V key.
 - **Fine-tuning.** The selection has handles; arrow keys move it by 1 pixel, Shift+arrows resize it.
 - **Toolbars next to the selection**: tools on the side, colors and actions below.
 
@@ -92,6 +123,7 @@ Pometka remembers the color, highlighter color, size and fill by itself, and the
 - 8 colors plus any custom one, three sizes, filled shapes. Shift snaps lines to 15° and makes shapes regular.
 - Any annotation can be selected (P), moved, deleted, recolored, resized, or reshaped by its ends or corners.
   Double-click a text to edit it. Unlimited undo and redo.
+- Pometka finds and covers emails, phones, cards, passwords and keys by itself (H).
 - The color picker (K) copies the color code under the cursor and selects it for annotations.
 
 ### Output
@@ -123,6 +155,8 @@ Pometka is installed into `~/.local` for the current user; to remove it, run `./
   `gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"`.
 
 Pometka needs the OpenGL and xkbcommon libraries, which any distribution with a desktop environment already has.
+Text capture and video need two more programs; on Ubuntu and Debian: `sudo apt install tesseract-ocr tesseract-ocr-rus ffmpeg`.
+Video recording works on X11 only for now.
 
 ### macOS 11 and later
 Download `Pometka-<version>-macos.dmg` (Apple Silicon and Intel) and drag Pometka to Applications.
@@ -152,6 +186,8 @@ The app is not notarized by Apple yet, so open it the first time with right-clic
 | Blur | U | | Open file | Ctrl+O |
 | Pixelate | X | | Paste image | Ctrl+V |
 | Color picker | K | | Last area | L |
+| Hide personal data | H | | Copy text and QR | O |
+| | | | Record video | V |
 
 The interface is in Russian for now.
 
@@ -162,6 +198,8 @@ pometka                     capture the screen and select an area
 pometka -f image.png        open a file in the editor (-f - reads stdin)
 pometka -o PATTERN          file name for Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
 pometka --last              capture with the last area already selected
+pometka --text              copy text and QR codes from an area
+pometka --record            record an area; run again to start, once more to stop
 pometka --settings          settings window
 pometka --delay 3           capture after 3 seconds
 pometka --tray              background mode: Print Screen, ⌘⇧2 on a Mac

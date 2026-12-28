@@ -177,12 +177,12 @@ pub fn hold_clipboard() -> i32 {
     }
 }
 
-/// Папка «Изображения» по XDG (`~/.config/user-dirs.dirs`).
-pub fn pictures_dir() -> Option<PathBuf> {
+/// Папка пользователя по XDG (`~/.config/user-dirs.dirs`), например `XDG_PICTURES_DIR`.
+pub fn user_dir(key: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
     let text = std::fs::read_to_string(cfg.join("user-dirs.dirs")).ok()?;
-    let line = text.lines().find_map(|l| l.trim().strip_prefix("XDG_PICTURES_DIR="))?;
+    let line = text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))?;
     let v = line.trim_matches('"').replace("$HOME", &home.to_string_lossy());
     Some(PathBuf::from(v))
 }
@@ -255,12 +255,12 @@ pub fn run() -> Result<(), String> {
     let map = conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
     let per = map.keysyms_per_keycode as usize;
     let set = crate::settings::Settings::load();
-    // (код клавиши, модификаторы, снимок прошлой области)
-    let mut keys: Vec<(u8, ModMask, bool)> = Vec::new();
-    for (h, last) in [(&set.hotkey, false), (&set.repeat, true)] {
+    // (код клавиши, модификаторы, аргумент запуска)
+    let mut keys: Vec<(u8, ModMask, &str)> = Vec::new();
+    for (h, arg) in [(&set.hotkey, ""), (&set.repeat, "--last"), (&set.text, "--text"), (&set.record, "--record")] {
         let Some((sym, mods)) = x_key(h) else { continue };
         let n = keys.len();
-        keys.extend(map.keysyms.chunks(per.max(1)).enumerate().filter(|(_, syms)| syms.contains(&sym)).map(|(i, _)| (min + i as u8, mods, last)));
+        keys.extend(map.keysyms.chunks(per.max(1)).enumerate().filter(|(_, syms)| syms.contains(&sym)).map(|(i, _)| (min + i as u8, mods, arg)));
         if keys.len() == n {
             eprintln!("pometka: на клавиатуре нет клавиши {}", h.label());
         }
@@ -285,14 +285,14 @@ pub fn run() -> Result<(), String> {
         let ev = conn.wait_for_event().map_err(|e| e.to_string())?;
         if let Event::KeyPress(e) = ev {
             let state = u16::from(e.state) & u16::from(ModMask::CONTROL | ModMask::SHIFT | ModMask::M1 | ModMask::M4);
-            let Some(&(_, _, last)) = keys.iter().find(|(c, m, _)| *c == e.detail && u16::from(*m) == state) else { continue };
+            let Some(&(_, _, arg)) = keys.iter().find(|(c, m, _)| *c == e.detail && u16::from(*m) == state) else { continue };
             children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
             let mut cmd = std::process::Command::new(&exe);
             if let Ok(a) = std::env::var("POMETKA_TRAY_ARGS") {
                 cmd.args(a.split_whitespace());
             }
-            if last {
-                cmd.arg("--last");
+            if !arg.is_empty() {
+                cmd.arg(arg);
             }
             if let Ok(c) = cmd.spawn() {
                 children.push(c);
