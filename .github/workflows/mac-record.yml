@@ -21,25 +21,32 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Как ведёт себя screencapture
-        run: sw_vers; uname -m; python3 scripts/macos/probe-record.py
-      - name: Запись из Pometka
+      - name: Сборка
+        run: cargo build --release
+      - name: Программа целиком
+        timeout-minutes: 3
         run: |
-          POMETKA_TEST_MOV=/tmp/a.mov cargo test --release really_records -- --ignored --nocapture
+          python3 scripts/macos/check-app.py target/release/pometka /tmp/a.mov
           swift scripts/macos/check-mov.swift /tmp/a.mov
-      - name: Запасная запись, без screencapture
+      - name: Программа целиком, микрофон
         if: always()
+        timeout-minutes: 3
         run: |
-          (sleep 7; pid=$(pgrep -f 'deps/pometka|out/pometka' | head -1); sample "$pid" 1 -file /tmp/s.txt >/dev/null 2>&1; grep -E 'Thread_|AVF|AVCapture|CMIO|TCC|SkyLight|mach_msg|dispatch_' /tmp/s.txt | head -60) &
-          POMETKA_TEST_OWN=1 POMETKA_TEST_MOV=/tmp/c.mov cargo test --release really_records -- --ignored --nocapture
-          swift scripts/macos/check-mov.swift /tmp/c.mov
-      - name: Запасная запись с микрофоном
-        if: always()
-        run: |
-          POMETKA_TEST_OWN=1 POMETKA_TEST_MIC=1 POMETKA_TEST_MOV=/tmp/d.mov cargo test --release really_records -- --ignored --nocapture
-          swift scripts/macos/check-mov.swift /tmp/d.mov
-      - name: Запись с микрофоном
-        if: always()
-        run: |
-          POMETKA_TEST_MIC=1 POMETKA_TEST_MOV=/tmp/b.mov cargo test --release really_records -- --ignored --nocapture
+          MIC=1 python3 scripts/macos/check-app.py target/release/pometka /tmp/b.mov
           swift scripts/macos/check-mov.swift /tmp/b.mov
+      - name: Программа целиком, запасная запись
+        if: always()
+        timeout-minutes: 3
+        run: |
+          POMETKA_TEST_OWN=1 python3 scripts/macos/check-app.py target/release/pometka /tmp/c.mov
+          swift scripts/macos/check-mov.swift /tmp/c.mov
+      - name: Программа целиком, запасная запись с микрофоном
+        if: always()
+        timeout-minutes: 3
+        run: |
+          MIC=1 POMETKA_TEST_OWN=1 python3 scripts/macos/check-app.py target/release/pometka /tmp/d.mov
+          swift scripts/macos/check-mov.swift /tmp/d.mov
+      - name: Как ведёт себя screencapture
+        if: always()
+        timeout-minutes: 4
+        run: sw_vers; uname -m; python3 scripts/macos/probe-record.py

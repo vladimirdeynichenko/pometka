@@ -193,9 +193,11 @@ impl Own {
         if self.stopped.is_none() {
             self.stopped = Some(Instant::now());
             if self.recording {
-                unsafe {
-                    let _: () = msg_send![self.output, stopRecording];
-                }
+                // Остановка внутри ждёт главный поток: из него самого она зависает.
+                let o = self.output as usize;
+                std::thread::spawn(move || unsafe {
+                    let _: () = msg_send![o as Id, stopRecording];
+                });
             }
         }
     }
@@ -215,18 +217,17 @@ impl Own {
         let res = match told {
             Some(e) => e,
             None => {
-                // Делегата могли не позвать: судить по самой записи.
-                let active: Bool = unsafe { msg_send![self.output, isRecording] };
-                let since = self.stopped?.elapsed();
-                if since < Duration::from_secs(if active.as_bool() { 10 } else { 3 }) {
+                // Делегата могли не позвать: судить по самому файлу.
+                if self.stopped?.elapsed() < Duration::from_secs(10) {
                     return None;
                 }
                 "запись не закрыла файл".into()
             }
         };
-        unsafe {
-            let _: () = msg_send![self.session, stopRunning];
-        }
+        let s = self.session as usize;
+        std::thread::spawn(move || unsafe {
+            let _: () = msg_send![s as Id, stopRunning];
+        });
         // Ошибка бывает и у целого файла, например когда закончилось место.
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
             return Some(Ok(()));
