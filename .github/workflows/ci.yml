@@ -37,7 +37,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential curl ca-certificates git pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev libgl1-mesa-dri libegl1 \
-            gnome-shell xdg-desktop-portal-gnome pipewire-pulse wireplumber pulseaudio-utils dbus-x11 ffmpeg \
+            gnome-shell xdg-desktop-portal-gnome pipewire-pulse wireplumber pulseaudio-utils dbus dbus-x11 ffmpeg \
             gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-libav \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
       - uses: actions/checkout@v7
@@ -45,4 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - name: Запись видео со звуком
-        run: bash scripts/linux/check-wayland.sh target/release/pometka
+        # В контейнере нет системной шины D-Bus, а без неё GNOME не запускается.
+        run: |
+          mkdir -p /run/dbus && dbus-daemon --system --fork
+          bash scripts/linux/check-wayland.sh target/release/pometka
