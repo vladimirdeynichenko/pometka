@@ -1,6 +1,6 @@
 [package]
 name = "pometka"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 description = "Screenshot tool for Windows, macOS and Linux with region selection and annotations"
 license = "MPL-2.0"
@@ -29,6 +29,9 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "a
 x11rb = { version = "0.13", features = ["randr"] }
 ashpd = { version = "0.10", default-features = false, features = ["async-std"] }
 pollster = "0.4"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.23"

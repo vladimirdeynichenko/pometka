@@ -26,6 +26,7 @@ mod sound;
 mod toolicons;
 #[cfg(windows)]
 mod tray;
+mod wayrec;
 
 use std::io::Read;
 
@@ -168,12 +169,21 @@ fn main() {
         return;
     }
     let last = args.contains("--last");
-    let goal = if args.contains("--record") {
+    let pick: Option<String> = args.opt_value_from_str("--pick-area").unwrap_or(None);
+    let goal = if pick.is_some() {
+        record::PICK.store(true, std::sync::atomic::Ordering::Relaxed);
+        app::Goal::Record
+    } else if args.contains("--record") {
         // Запись уже идёт — та же клавиша её останавливает.
         if record::stop_running() {
             return;
         }
         record::check().unwrap_or_else(|e| fail(&e));
+        // Wayland: область выбирают на кадре того потока, который пишется.
+        #[cfg(target_os = "linux")]
+        if linux::is_wayland() {
+            return wayrec::run(None);
+        }
         app::Goal::Record
     } else if args.contains("--text") {
         app::Goal::Text
@@ -222,6 +232,21 @@ fn main() {
             Some(p) => image::open(p).map(|i| i.to_rgba8()).unwrap_or_else(|_| demo_image(w, h)),
             None => demo_image(w, h),
         }
+    } else if let Some(p) = &pick {
+        // Кадр записываемого экрана: окно на весь экран, как при снимке.
+        let img = image::open(p).unwrap_or_else(|e| fail(&format!("не открывается кадр экрана: {e}"))).to_rgba8();
+        let (w, h) = img.dimensions();
+        overlay = Some(app::Overlay {
+            origin: (0, 0),
+            size: (w, h),
+            monitors: vec![Rect::from_min_size(pos2(0.0, 0.0), eframe::egui::vec2(w as f32, h as f32))],
+            cursor: pos2(w as f32 / 2.0, h as f32 / 2.0),
+            keep_window: false,
+            fit: true,
+            frames: 0,
+            focused: false,
+        });
+        img
     } else if let Some(f) = &file {
         let loaded = if f == "-" {
             let mut buf = Vec::new();
