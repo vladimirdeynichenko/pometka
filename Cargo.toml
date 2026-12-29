@@ -30,6 +30,8 @@ x11rb = { version = "0.13", features = ["randr"] }
 ashpd = { version = "0.10", default-features = false, features = ["async-std"] }
 pollster = "0.4"
 libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.23"

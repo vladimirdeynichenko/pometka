@@ -41,30 +41,38 @@ window() { # дождаться окна с таким заголовком
   fail "не открылось окно «$1»"
 }
 
-# record ЗВУК МИКРОФОН ОСТАНОВКА — записать область 640×360 и проверить файл
+# record ЗВУК МИКРОФОН ОСТАНОВКА [button] — записать область 640×360 и проверить файл;
+# button — кнопкой записи после выделения на обычном снимке, иначе командой --record
 record() {
   rm -f "$W"/video/*
   printf 'video_folder=%s/video\nsound=%s\nmic=%s\n' "$W" "$1" "$2" >"$W/pometka/settings.ini"
-  POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=1" "$exe" --record 2>"$W/pometka.txt" & pid=$!
+  if [[ "${4:-}" == button ]]; then
+    POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=0.3;record" "$exe" 2>"$W/pometka.txt" &
+  else
+    POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=1" "$exe" --record 2>"$W/pometka.txt" &
+  fi
   # Экран спрашивают один раз, дальше выбор запомнен.
   if [[ ! -s $W/pometka/screencast-token ]]; then window "Share Screen"; sleep 1; click 922 149; fi
   window "Pometka — запись"; sleep 0.5
   "$exe" --record; sleep 5
   if [[ $3 == icon ]]; then click 1156 16; else "$exe" --record; fi
   for _ in $(seq 30); do sleep 0.2; grep -q 'pometka: видео' "$W/pometka.txt" && break; done
-  kill $pid 2>/dev/null || fail "программа вышла раньше времени"
+  pkill -f "^$exe" || fail "программа вышла раньше времени"
   f=$(ls "$W"/video/*.mp4) || fail "нет файла"
   [[ $(ffprobe -v error -select_streams v -show_entries stream=codec_name,width,height -of csv=p=0 "$f") == h264,640,360 ]] || fail "не то видео"
   ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" | awk '{exit !($1 > 3 && $1 < 7)}' || fail "не та длительность"
   tone 440 "$1"; tone 1500 "$2"
-  echo "Записано: звук компьютера $1, микрофон $2, остановка $3"
+  echo "Записано: звук компьютера $1, микрофон $2, остановка $3 ${4:-}"
 }
 tone() { # тон слышен, когда источник включён, и не слышен, когда выключен
   local v
   v=$({ ffmpeg -hide_banner -i "$f" -af "bandpass=f=$1:width_type=h:w=40,volumedetect" -vn -f null - 2>&1 || true; } | sed -n 's/.*mean_volume: \(.*\) dB/\1/p')
   awk -v v="${v:--99}" -v on="$2" 'BEGIN {exit !(on ? v > -30 : v < -40)}' || fail "тон $1 Гц: ${v:-нет звука} дБ, включён: $2"
 }
-record 1 1 key
+# Снимок экрана без вопроса, как после ответа «Разрешить».
+store=org.freedesktop.impl.portal.PermissionStore
+gdbus call --session -d $store -o /org/freedesktop/impl/portal/PermissionStore -m $store.SetPermission screenshot true screenshot "" "['yes']" >/dev/null
+record 1 1 key button
 record 1 0 icon
 record 0 1 key
 record 0 0 key

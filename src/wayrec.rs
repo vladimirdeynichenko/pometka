@@ -101,22 +101,133 @@ fn packages(os: &str) -> String {
 
 // ---------- Портал ----------
 
+/// Экраны в координатах рабочего стола: x, y, ширина, высота с учётом масштаба.
+mod outputs {
+    use super::Area;
+    use wayland_client::protocol::{wl_output::WlOutput, wl_registry};
+    use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
+
+    #[derive(Default)]
+    struct State {
+        manager: Option<ZxdgOutputManagerV1>,
+        outputs: Vec<WlOutput>,
+        areas: Vec<Area>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for State {
+        fn event(s: &mut Self, reg: &wl_registry::WlRegistry, e: wl_registry::Event, _: &(), _: &Connection, q: &QueueHandle<Self>) {
+            let wl_registry::Event::Global { name, interface, version } = e else { return };
+            if interface == WlOutput::interface().name {
+                s.outputs.push(reg.bind(name, version.min(2), q, ()));
+            } else if interface == ZxdgOutputManagerV1::interface().name {
+                s.manager = Some(reg.bind(name, version.min(2), q, ()));
+            }
+        }
+    }
+
+    impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for State {
+        fn event(s: &mut Self, _: &zxdg_output_v1::ZxdgOutputV1, e: zxdg_output_v1::Event, i: &usize, _: &Connection, _: &QueueHandle<Self>) {
+            match e {
+                zxdg_output_v1::Event::LogicalPosition { x, y } => s.areas[*i][..2].copy_from_slice(&[x, y]),
+                zxdg_output_v1::Event::LogicalSize { width, height } => s.areas[*i][2..].copy_from_slice(&[width, height]),
+                _ => {}
+            }
+        }
+    }
+
+    delegate_noop!(State: ignore WlOutput);
+    delegate_noop!(State: ignore ZxdgOutputManagerV1);
+
+    /// Пусто, если система не рассказывает о расположении экранов.
+    pub fn list() -> Vec<Area> {
+        read().unwrap_or_default()
+    }
+
+    fn read() -> Option<Vec<Area>> {
+        let conn = Connection::connect_to_env().ok()?;
+        let mut queue = conn.new_event_queue();
+        let q = queue.handle();
+        conn.display().get_registry(&q, ());
+        let mut s = State::default();
+        queue.roundtrip(&mut s).ok()?;
+        let m = s.manager.clone()?;
+        s.areas = vec![[0; 4]; s.outputs.len()];
+        for (i, o) in s.outputs.iter().enumerate() {
+            m.get_xdg_output(o, &q, i);
+        }
+        queue.roundtrip(&mut s).ok()?;
+        s.areas.retain(|a| a[2] > 0 && a[3] > 0);
+        Some(s.areas)
+    }
+}
+
+/// Область на снимке всего рабочего стола `of` — экран, на котором её середина,
+/// и сама область долями этого экрана. Снимок сделан в одном масштабе для всех экранов.
+fn locate(a: Area, of: [i32; 2], outputs: &[Area]) -> Option<(Area, [f64; 4])> {
+    let min = |i: usize| outputs.iter().map(|o| o[i]).min();
+    let max = |i: usize| outputs.iter().map(|o| o[i] + o[i + 2]).max();
+    let (x0, y0, x1, y1) = (min(0)?, min(1)?, max(0)?, max(1)?);
+    let (kx, ky) = ((x1 - x0) as f64 / of[0] as f64, (y1 - y0) as f64 / of[1] as f64);
+    if (kx / ky - 1.0).abs() > 0.01 {
+        return None; // снимок не всего рабочего стола
+    }
+    let [x, y, w, h] = [a[0] as f64 * kx + x0 as f64, a[1] as f64 * ky + y0 as f64, a[2] as f64 * kx, a[3] as f64 * ky];
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let o = outputs.iter().find(|o| cx >= o[0] as f64 && cx < (o[0] + o[2]) as f64 && cy >= o[1] as f64 && cy < (o[1] + o[3]) as f64)?;
+    let (ow, oh) = (o[2] as f64, o[3] as f64);
+    // То, что заходит на соседний экран, отрезается: поток показывает только один.
+    let (l, t) = ((x - o[0] as f64).max(0.0), (y - o[1] as f64).max(0.0));
+    let (r, b) = ((x + w - o[0] as f64).min(ow), (y + h - o[1] as f64).min(oh));
+    Some((*o, [l / ow, t / oh, (r - l) / ow, (b - t) / oh]))
+}
+
+/// Доли экрана — в точки потока.
+fn on_stream([x, y, w, h]: [f64; 4], [sw, sh]: [i32; 2]) -> Area {
+    [x * sw as f64, y * sh as f64, w * sw as f64, h * sh as f64].map(|v| v.round() as i32)
+}
+
 /// Разрешённый показ экрана: живёт, пока жив объект.
 struct Cast {
     portal: Screencast<'static>,
     session: Session<'static, Screencast<'static>>,
     node: u32,
+    /// Какой экран выбрал пользователь; нули — портал не сказал.
+    screen: Area,
     closed: Arc<AtomicBool>,
 }
 
+/// Запомненные разрешения, по строке на экран: «x,y,ширина,высота=ключ», последний выбранный — в конце.
 fn token_file() -> Option<PathBuf> {
     crate::settings::config_dir().map(|d| d.join("screencast-token"))
 }
 
+fn token_key(screen: Area) -> String {
+    screen.map(|v| v.to_string()).join(",") + "="
+}
+
+/// Ключ нужного экрана, а без указания — последнего.
+fn token_for(text: &str, want: Option<Area>) -> Option<&str> {
+    match want.map(token_key) {
+        Some(k) => text.lines().find_map(|l| l.strip_prefix(k.as_str())),
+        None => text.lines().last().and_then(|l| l.split_once('=')).map(|l| l.1),
+    }
+}
+
+/// Каждый ключ действует один раз: взамен использованного система даёт новый.
+fn token_update(text: &str, used: Option<&str>, screen: Area, new: Option<&str>) -> String {
+    let key = token_key(screen);
+    let mut out: String = text.lines().filter(|l| !l.starts_with(&key) && used.map_or(true, |u| !l.ends_with(&format!("={u}")))).map(|l| format!("{l}\n")).collect();
+    if let Some(n) = new {
+        out += &format!("{key}{n}\n");
+    }
+    out
+}
+
 impl Cast {
-    /// None — пользователь закрыл системное окно выбора.
-    fn open() -> Result<Option<Cast>, String> {
-        match pollster::block_on(Self::ask()) {
+    /// `want` — экран, на котором выделена область. None — пользователь закрыл системное окно выбора.
+    fn open(want: Option<Area>) -> Result<Option<Cast>, String> {
+        match pollster::block_on(Self::ask(want)) {
             Ok(c) => Ok(Some(c)),
             Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
             Err(ashpd::Error::Response(ResponseError::Other)) => Err("Система не дала записать экран и не объяснила причину".into()),
@@ -128,27 +239,29 @@ impl Cast {
         }
     }
 
-    async fn ask() -> ashpd::Result<Cast> {
-        let token = token_file().and_then(|f| std::fs::read_to_string(f).ok()).filter(|t| !t.trim().is_empty());
+    async fn ask(want: Option<Area>) -> ashpd::Result<Cast> {
+        let saved = token_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let token = token_for(&saved, want);
         let portal = Screencast::new().await?;
         let cursor = match portal.available_cursor_modes().await {
             Ok(m) if m.contains(CursorMode::Embedded) => CursorMode::Embedded,
             _ => CursorMode::Hidden,
         };
         let session = portal.create_session().await?;
-        portal.select_sources(&session, cursor, SourceType::Monitor.into(), false, token.as_deref().map(str::trim), PersistMode::ExplicitlyRevoked).await?.response()?;
+        portal.select_sources(&session, cursor, SourceType::Monitor.into(), false, token, PersistMode::ExplicitlyRevoked).await?.response()?;
         let got = portal.start(&session, None).await?.response()?;
-        // Каждый ключ действует один раз: взамен использованного система даёт новый.
+        let stream = got.streams().first().ok_or(ashpd::Error::NoResponse)?;
+        let node = stream.pipe_wire_node_id();
+        let screen = match (stream.position(), stream.size()) {
+            (Some((x, y)), Some((w, h))) => [x, y, w, h],
+            _ => [0; 4],
+        };
         if let Some(f) = token_file() {
-            let saved = match got.restore_token() {
-                Some(t) => f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&f, t)),
-                None => std::fs::remove_file(&f).or(Ok(())),
-            };
-            if let Err(e) = saved {
+            let text = token_update(&saved, token, screen, got.restore_token());
+            if let Err(e) = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&f, text)) {
                 eprintln!("pometka: выбор экрана не запомнен: {e}");
             }
         }
-        let node = got.streams().first().ok_or(ashpd::Error::NoResponse)?.pipe_wire_node_id();
         let closed = Arc::new(AtomicBool::new(false));
         let rule = session_closed()?;
         let (flag, mut gone) = (closed.clone(), Box::pin(zbus::MessageStream::for_match_rule(rule, portal.connection(), None).await?));
@@ -159,7 +272,7 @@ impl Cast {
             pollster::block_on(watch);
             flag.store(true, Ordering::SeqCst);
         });
-        Ok(Cast { portal, session, node, closed })
+        Ok(Cast { portal, session, node, screen, closed })
     }
 
     /// Источник картинки для gst-launch; каждому процессу — своё соединение с PipeWire.
@@ -333,12 +446,28 @@ fn window(args: &[&std::ffi::OsStr]) -> Option<Vec<i32>> {
 /// Записать видео. `from` — область, уже выбранная на снимке, и размер этого снимка.
 pub fn run(from: Option<(Area, [i32; 2])>) {
     let codecs = codecs().unwrap_or_else(|e| crate::fail(&e));
-    let Some(cast) = Cast::open().unwrap_or_else(|e| crate::fail(&e)) else { return };
+    let screens = outputs::list();
+    let from = from.and_then(|(a, of)| locate(a, of, &screens));
+    let open = || Cast::open(from.map(|f| f.0)).unwrap_or_else(|e| crate::fail(&e));
+    let Some(mut cast) = open() else { return };
+    // Экран один или портал назвал именно тот, где выделена область. Положение сравнивается
+    // без размера: некоторые порталы дают размер в точках, а не с учётом масштаба.
+    let same = |c: &Cast, want: Area| screens.len() == 1 || (c.screen[2] > 0 && c.screen[..2] == want[..2]);
+    if from.is_some_and(|f| cast.screen[2] > 0 && !same(&cast, f.0)) {
+        // Выбран другой экран: объяснить и спросить ещё раз.
+        let _ = pollster::block_on(cast.session.close());
+        let _ = Note::show("Выбран другой экран", "Область выделена на другом экране. Выберите в системном окне тот, где она находится.", &[], false);
+        match open() {
+            Some(c) => cast = c,
+            None => return,
+        }
+    }
     let png = cast.frame().unwrap_or_else(|e| crate::fail(&e));
     let size = image::image_dimensions(&png).map(|(w, h)| [w as i32, h as i32]);
     let size = size.unwrap_or_else(|e| crate::fail(&format!("не читается кадр экрана: {e}")));
-    let area = match from.and_then(|(a, of)| rescale(a, of, size)) {
-        Some(a) => Some(a),
+    // Снова не тот экран или портал его не назвал — область выбирают на самом потоке.
+    let area = match from.filter(|f| same(&cast, f.0)) {
+        Some(f) => Some(on_stream(f.1, size)),
         None => window(&["--pick-area".as_ref(), png.as_os_str()]).and_then(|v| v.try_into().ok()),
     };
     let _ = std::fs::remove_file(&png);
@@ -427,12 +556,6 @@ pub fn run(from: Option<(Area, [i32; 2])>) {
     }
 }
 
-/// Область со снимка — в точки потока. None, если снимок не с того же экрана (например, со всех сразу).
-fn rescale(a: Area, [w, h]: [i32; 2], [sw, sh]: [i32; 2]) -> Option<Area> {
-    let (kx, ky) = (sw as f64 / w as f64, sh as f64 / h as f64);
-    ((kx / ky - 1.0).abs() < 0.01).then(|| [a[0] as f64 * kx, a[1] as f64 * ky, a[2] as f64 * kx, a[3] as f64 * ky].map(|v| v.round() as i32))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,9 +565,36 @@ mod tests {
         assert_eq!(crop([10, 20, 301, 201], [1280, 720]), [10, 20, 970, 500]);
         assert_eq!(crop([0, 0, 1366, 768], [1366, 768]), [0, 0, 0, 0]);
         assert_eq!(crop([-5, 700, 5000, 100], [1280, 719]), [0, 700, 0, 1]);
-        assert_eq!(rescale([100, 50, 200, 100], [2560, 1440], [1280, 720]), Some([50, 25, 100, 50]));
-        // Снимок двух экранов рядом, поток — одного.
-        assert_eq!(rescale([0, 0, 9, 9], [3840, 1080], [1920, 1080]), None);
+    }
+
+    #[test]
+    fn area_finds_its_screen() {
+        let two = [[0, 0, 1920, 1080], [1920, 0, 1280, 720]];
+        // Снимок вдвое крупнее, область на втором экране, поток в точках этого экрана.
+        let (o, part) = locate([4000, 200, 640, 360], [6400, 2160], &two).unwrap();
+        assert_eq!(o, two[1]);
+        assert_eq!(on_stream(part, [2560, 1440]), [160, 200, 640, 360]);
+        // Область на стыке остаётся на экране, где её середина, без чужой части.
+        let (o, part) = locate([1800, 0, 200, 100], [3200, 1080], &two).unwrap();
+        assert_eq!((o, on_stream(part, [1920, 1080])), (two[0], [1800, 0, 120, 100]));
+        // Экран слева от главного: координаты отрицательные.
+        let left = [[-1280, 0, 1280, 720], [0, 0, 1280, 720]];
+        assert_eq!(locate([10, 10, 100, 100], [2560, 720], &left).unwrap().0, left[0]);
+        assert!(locate([0, 0, 9, 9], [1920, 1080], &two).is_none());
+        assert!(locate([0, 0, 9, 9], [1920, 1080], &[]).is_none());
+    }
+
+    #[test]
+    fn tokens_by_screen() {
+        let (a, b) = ([0, 0, 1920, 1080], [1920, 0, 1280, 720]);
+        let t = token_update("", None, a, Some("one"));
+        let t = token_update(&t, None, b, Some("two"));
+        assert_eq!((token_for(&t, Some(a)), token_for(&t, Some(b)), token_for(&t, None)), (Some("one"), Some("two"), Some("two")));
+        // Использованный ключ заменяется, чужой остаётся; «не запоминать» — ключа нет.
+        let t = token_update(&t, Some("one"), a, Some("three"));
+        assert_eq!(t, "1920,0,1280,720=two\n0,0,1920,1080=three\n");
+        assert_eq!(token_for(&token_update(&t, Some("three"), a, None), Some(a)), None);
+        assert_eq!(token_for("", None), None);
     }
 
     #[test]
