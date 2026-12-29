@@ -159,8 +159,16 @@ Pometka запишет до 60 секунд вместе с курсором. Д
   `gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"`.
 
 Нужны библиотеки OpenGL и xkbcommon, они есть в любом дистрибутиве с графическим окружением.
-Для захвата текста и видео поставьте ещё две программы, в Ubuntu и Debian так:
-`sudo apt install tesseract-ocr tesseract-ocr-rus ffmpeg`. Запись видео пока работает только на X11.
+Для захвата текста нужен Tesseract, в Ubuntu и Debian: `sudo apt install tesseract-ocr tesseract-ocr-rus`.
+
+**Запись видео** на X11 использует ffmpeg (`sudo apt install ffmpeg`), на Wayland — GStreamer:
+- Ubuntu и Debian: `sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav`
+- Fedora: `sudo dnf install gstreamer1 pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264`
+
+На Wayland при первой записи система спросит, какой экран показать. Отметьте «Запомнить», и дальше вопроса не будет.
+Во время записи окон Pometka на экране нет, чтобы они не попали в кадр. Остановить запись можно повторным запуском
+`pometka --record` (назначьте ему клавишу), системным значком записи на верхней панели, а в GNOME ещё и кнопкой
+в уведомлении. Через 60 секунд она остановится сама.
 
 ### macOS 11 и новее
 Скачайте `Pometka-<версия>-macos.dmg` (Apple Silicon и Intel) и перетащите Pometka в «Программы».

@@ -41,6 +41,11 @@ if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
   echo "(GNOME: Параметры → Клавиатура → Комбинации клавиш; KDE: Параметры → Комбинации клавиш)."
   echo "В GNOME сначала освободите клавишу от встроенного снимка экрана:"
   echo "  gsettings set org.gnome.shell.keybindings show-screenshot-ui \"[]\""
+  echo "Запись видео — команда «$bin/pometka --record»: ей тоже назначьте клавишу, она же останавливает запись."
+  # Чего не хватает, скажет сама программа при первой записи; здесь — подсказка заранее.
+  if ! command -v gst-inspect-1.0 >/dev/null || ! gst-inspect-1.0 --exists pipewiresrc 2>/dev/null; then
+    echo "Для записи видео нужен GStreamer с модулем PipeWire, команды установки — в README."
+  fi
 else
   mkdir -p "$autostart"
   cat > "$autostart/pometka-tray.desktop" <<EOD

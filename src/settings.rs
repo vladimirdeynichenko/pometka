@@ -458,7 +458,7 @@ impl eframe::App for Window {
             let wayland = false;
             ui.strong("Горячие клавиши");
             if wayland {
-                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — «pometka», прошлая область — «pometka --last», текст — «pometka --text».");
+                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — «pometka», прошлая область — «pometka --last», текст — «pometka --text», видео — «pometka --record».");
             } else {
                 egui::Grid::new("keys").num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| {
                     for (label, h) in [("Снимок", &mut s.hotkey), ("Прошлая область", &mut s.repeat), ("Текст и QR", &mut s.text), ("Видео", &mut s.record)] {

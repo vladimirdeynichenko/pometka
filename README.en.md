@@ -158,8 +158,16 @@ Pometka is installed into `~/.local` for the current user; to remove it, run `./
   `gsettings set org.gnome.shell.keybindings show-screenshot-ui "[]"`.
 
 Pometka needs the OpenGL and xkbcommon libraries, which any distribution with a desktop environment already has.
-Text capture and video need two more programs; on Ubuntu and Debian: `sudo apt install tesseract-ocr tesseract-ocr-rus ffmpeg`.
-Video recording works on X11 only for now.
+Text capture needs Tesseract; on Ubuntu and Debian: `sudo apt install tesseract-ocr tesseract-ocr-rus`.
+
+**Video recording** uses ffmpeg on X11 (`sudo apt install ffmpeg`) and GStreamer on Wayland:
+- Ubuntu and Debian: `sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-plugins-{good,bad,ugly} gstreamer1.0-libav`
+- Fedora: `sudo dnf install gstreamer1 pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264`
+
+On Wayland the system asks which screen to share the first time. Keep "Remember this selection" on and it will not ask again.
+Pometka shows no windows while recording, so they never end up in the video. To stop, run `pometka --record` again
+(bind it to a key), click the system recording indicator in the top bar or, on GNOME, use the button in the notification.
+Recording stops by itself after 60 seconds.
 
 ### macOS 11 and later
 Download `Pometka-<version>-macos.dmg` (Apple Silicon and Intel) and drag Pometka to Applications.

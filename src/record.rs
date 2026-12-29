@@ -10,6 +10,7 @@
 //! Пишет отдельный процесс `pometka --recorder` с маленькой панелью: сначала выбор звука
 //! и кнопка «Начать», потом время, стоп и отмена.
 //! Windows — GDI и Media Foundation (H.264 в MP4), Linux на X11 — установленный ffmpeg,
+//! Linux на Wayland — портал и GStreamer (wayrec.rs),
 //! macOS — системная программа screencapture, а если она отказала сразу — AVFoundation (macrec.rs).
 
 use std::path::{Path, PathBuf};
@@ -21,8 +22,10 @@ use crate::toolicons::{action_button, paint_action, Action};
 
 /// Предел длительности в секундах.
 pub const LIMIT: u32 = 60;
-const FPS: u32 = 30;
+pub const FPS: u32 = 30;
 const PANEL: egui::Vec2 = egui::vec2(372.0, 44.0);
+/// Прибавка для строки о том, как остановить запись, когда панели во время неё нет.
+const ASK: egui::Vec2 = egui::vec2(48.0, 26.0);
 
 /// Область: x, y, ширина, высота в координатах рабочего стола.
 pub type Area = [i32; 4];
@@ -32,11 +35,18 @@ pub fn check() -> Result<(), String> {
     engine::check()
 }
 
+/// Окно открыто только для выбора области (`--pick-area`): ответ — в stdout.
+pub static PICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn spawn(area: Area, monitor: Area) -> Result<(), String> {
-    check()?;
     if area[2] < 64 || area[3] < 64 {
         return Err("Для видео нужна область не меньше 64×64".into());
     }
+    if PICK.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("{}", area.map(|v| v.to_string()).join(","));
+        return Ok(());
+    }
+    check()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let spec = area.iter().chain(&monitor).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
     std::process::Command::new(exe).args(["--recorder", &spec]).env_remove("POMETKA_SCRIPT").spawn().map(|_| ()).map_err(|e| format!("Запись не запускается: {e}"))
@@ -44,7 +54,7 @@ pub fn spawn(area: Area, monitor: Area) -> Result<(), String> {
 
 // ---------- Остановка той же клавишей ----------
 
-fn mark(ext: &str) -> PathBuf {
+pub fn mark(ext: &str) -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     dir.join(format!("pometka-recording.{ext}"))
 }
@@ -70,7 +80,6 @@ enum Stage {
 
 struct Panel {
     area: Area,
-    dir: PathBuf,
     rec: Option<engine::Rec>,
     border: Option<engine::Border>,
     path: PathBuf,
@@ -80,6 +89,8 @@ struct Panel {
     beat: Instant,
     /// Звук компьютера и микрофон.
     on: [bool; 2],
+    /// Только спросить о звуке: пишет другой процесс (Wayland).
+    ask: bool,
     /// Сообщение о звуке, пока его показывают.
     note: Option<(String, Instant)>,
     shot: Option<PathBuf>,
@@ -87,21 +98,35 @@ struct Panel {
     flips: Vec<(f32, usize)>,
 }
 
-pub fn run(spec: &str) {
-    let v: Vec<i32> = spec.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-    let [x, y, w, h, mx, my, mw, mh] = v[..] else { crate::fail("неверная область записи") };
-    let set = crate::settings::Settings::load();
-    let on = [set.sound, set.mic];
-    let dir = set.video_folder();
+/// Папка видео (создаётся) и имя нового файла в ней.
+pub fn new_file() -> (PathBuf, PathBuf) {
+    let dir = crate::settings::Settings::load().video_folder();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         crate::fail(&format!("не создаётся папка видео {}: {e}", dir.display()));
     }
+    let path = dir.join(crate::settings::expand("pometka-%Y-%m-%d_%H-%M-%S").unwrap_or_default() + engine::EXT);
+    (dir, path)
+}
+
+pub fn run(spec: &str) {
+    let ask = spec == "ask";
+    let spec = if ask { "0,0,0,0,0,0,0,0" } else { spec };
+    let v: Vec<i32> = spec.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x, y, w, h, mx, my, mw, mh] = v[..] else { crate::fail("неверная область записи") };
+    #[cfg(target_os = "linux")]
+    if !ask && crate::linux::is_wayland() {
+        return crate::wayrec::run(Some(([x, y, w, h], [mw, mh])));
+    }
+    let set = crate::settings::Settings::load();
+    let on = [set.sound, set.mic];
+    let _ = new_file(); // папка должна быть доступна до начала записи
     let zone = Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32));
     let mon = Rect::from_min_size(pos2(mx as f32, my as f32), vec2(mw as f32, mh as f32));
 
     #[cfg(target_os = "linux")]
     std::env::set_var("WINIT_X11_SCALE_FACTOR", "1");
     let at = place(zone, mon, PANEL);
+    let size = if ask { PANEL + ASK } else { PANEL };
     let vp = egui::ViewportBuilder::default()
         .with_title("Pometka — запись")
         .with_app_id("pometka")
@@ -112,7 +137,7 @@ pub fn run(spec: &str) {
         .with_taskbar(false)
         .with_active(false)
         .with_position(at)
-        .with_inner_size(PANEL);
+        .with_inner_size(size);
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     let res = eframe::run_native(
         "Pometka recorder",
@@ -125,7 +150,7 @@ pub fn run(spec: &str) {
             let flips = std::env::var("POMETKA_RECORD_FLIP").unwrap_or_default();
             let flips = flips.split(',').filter_map(|s| s.split_once(':')).filter_map(|(t, i)| Some((t.parse().ok()?, i.parse().ok().filter(|i| *i < 2)?))).collect();
             let shot = std::env::var_os("POMETKA_RECORD_SHOT").map(PathBuf::from);
-            Ok(Box::new(Panel { area, dir, rec: None, border: engine::Border::new(area), path: PathBuf::new(), stage: Stage::Ready, at, frames: 0, beat: Instant::now(), on, note: None, shot, shot_rec: false, flips }))
+            Ok(Box::new(Panel { area, ask, rec: None, border: if ask { None } else { engine::Border::new(area) }, path: PathBuf::new(), stage: Stage::Ready, at, frames: 0, beat: Instant::now(), on, note: None, shot, shot_rec: false, flips }))
         }),
     );
     let _ = std::fs::remove_file(mark("on"));
@@ -150,7 +175,11 @@ fn place(area: Rect, mon: Rect, size: egui::Vec2) -> Pos2 {
 
 impl Panel {
     fn begin(&mut self) {
-        self.path = self.dir.join(crate::settings::expand("pometka-%Y-%m-%d_%H-%M-%S").unwrap_or_default() + engine::EXT);
+        if self.ask {
+            println!("{},{}", self.on[0] as u8, self.on[1] as u8);
+            self.leave();
+        }
+        self.path = new_file().1;
         match engine::Rec::start(self.area, &self.path, self.on) {
             Ok(rec) => self.rec = Some(rec),
             Err(e) => {
@@ -250,6 +279,11 @@ impl eframe::App for Panel {
         }
         self.note.take_if(|n| n.1.elapsed() > Duration::from_secs(4));
 
+        if self.ask {
+            egui::TopBottomPanel::bottom("stop").show_separator_line(false).exact_height(ASK.y).show(ctx, |ui| {
+                ui.label(RichText::new("Остановить: снова запустить запись или значок записи на панели").size(12.0).color(Color32::from_gray(170)));
+            });
+        }
         let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10.0, 8.0));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.horizontal_centered(|ui| match &self.stage {
@@ -398,6 +432,11 @@ fn start_button(ui: &mut egui::Ui) -> bool {
 }
 
 /// Показать файл в проводнике.
+#[cfg(target_os = "linux")]
+pub fn show_in_folder(p: &Path) {
+    reveal(p);
+}
+
 fn reveal(p: &Path) {
     use std::process::Command;
     #[cfg(windows)]
@@ -414,14 +453,14 @@ fn reveal(p: &Path) {
 
 /// Запись внешней программой: ffmpeg на Linux, screencapture на Mac.
 #[cfg(not(windows))]
-struct Outer {
-    child: std::process::Child,
-    began: Instant,
+pub struct Outer {
+    pub child: std::process::Child,
+    pub began: Instant,
 }
 
 #[cfg(not(windows))]
 impl Outer {
-    fn finished(&mut self, path: &Path, who: &str) -> Option<Result<(), String>> {
+    pub fn finished(&mut self, path: &Path, who: &str) -> Option<Result<(), String>> {
         use std::io::Read;
         match self.child.try_wait() {
             Ok(None) => None,
@@ -828,7 +867,7 @@ mod engine {
 
     pub fn check() -> Result<(), String> {
         if crate::linux::is_wayland() {
-            return Err("На Wayland запись видео в Pometka пока не работает. В GNOME есть своя: Ctrl+Alt+Shift+R, в KDE — Spectacle".into());
+            return crate::wayrec::check();
         }
         Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| "Для записи видео установите ffmpeg, например: sudo apt install ffmpeg".into())
     }
