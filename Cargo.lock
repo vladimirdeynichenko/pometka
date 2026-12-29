@@ -3071,6 +3071,8 @@ dependencies = [
  "rqrr",
  "tiny-skia",
  "tray-icon",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.58.0",
  "winit",
  "x11rb",
