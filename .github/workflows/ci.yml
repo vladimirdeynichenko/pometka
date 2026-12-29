@@ -45,7 +45,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - name: Запись видео со звуком
-        # В контейнере нет системной шины D-Bus, а без неё GNOME не запускается.
+        # В контейнере нет системной шины D-Bus и systemd-logind. Без шины GNOME не запускается,
+        # а по папке seats, оставшейся от установки пакетов, он ждёт logind и падает.
         run: |
+          rm -rf /run/systemd/seats
           mkdir -p /run/dbus && dbus-daemon --system --fork
           bash scripts/linux/check-wayland.sh target/release/pometka
