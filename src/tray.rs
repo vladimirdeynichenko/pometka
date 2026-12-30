@@ -37,14 +37,16 @@ const ID_LAST: usize = 3;
 const ID_SETTINGS: usize = 4;
 const ID_TEXT: usize = 5;
 const ID_RECORD: usize = 6;
+const ID_SCREEN: usize = 7;
+const ID_UPDATE: usize = 8;
 
 /// Аргументы запуска в порядке KEYS.
-const MODES: [&str; 4] = ["", "--last", "--text", "--record"];
+const MODES: [&str; 5] = ["", "--last", "--text", "--record", "--record-screen"];
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// Клавиши снимка, прошлой области, текста и видео: код клавиши | модификаторы << 8; 0 — не назначена.
-static KEYS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// Клавиши снимка, прошлой области, текста, видео области и экрана: код клавиши | модификаторы << 8; 0 — не назначена.
+static KEYS: [AtomicU32; 5] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// Код нажатой нашей клавиши | (номер в KEYS + 1) << 8, пока её не отпустят.
 static ARMED: AtomicU32 = AtomicU32::new(0);
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
@@ -80,7 +82,7 @@ fn pack(h: &Hotkey) -> u32 {
 
 fn load_keys() {
     let s = Settings::load();
-    for (k, h) in KEYS.iter().zip([&s.hotkey, &s.repeat, &s.text, &s.record]) {
+    for (k, h) in KEYS.iter().zip([&s.hotkey, &s.repeat, &s.text, &s.record, &s.record_screen]) {
         k.store(pack(h), Ordering::Relaxed);
     }
 }
@@ -198,8 +200,10 @@ unsafe fn show_menu(hwnd: HWND) {
     item(ID_LAST, "Снимок прошлой области", &s.repeat);
     item(ID_TEXT, "Скопировать текст или QR-код", &s.text);
     item(ID_RECORD, "Записать область на видео", &s.record);
+    item(ID_SCREEN, "Записать весь экран на видео", &s.record_screen);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Настройки…"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, w!("Проверить обновления"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Выход"));
     let mut pt = POINT::default();
@@ -234,8 +238,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_LAST => launch(true, 1),
                 ID_TEXT => launch(true, 2),
                 ID_RECORD => launch(true, 3),
+                ID_SCREEN => launch(true, 4),
                 ID_SETTINGS => {
                     let _ = crate::settings::open_window();
+                }
+                ID_UPDATE => {
+                    let _ = crate::settings::open_self("--check-update");
                 }
                 ID_EXIT => {
                     let _ = DestroyWindow(hwnd);

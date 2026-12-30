@@ -26,6 +26,7 @@ mod sound;
 mod toolicons;
 #[cfg(windows)]
 mod tray;
+mod update;
 mod wayrec;
 
 use std::io::Read;
@@ -46,9 +47,15 @@ Pometka — снимки экрана с выделением области и 
       --last                 снимок с уже выделенной прошлой областью
       --text                 выделить область и скопировать из неё текст и QR-коды;
                              вместе с -f — распознать картинку из файла
-      --record               выделить область и записать её на видео (до 60 секунд);
+      --record               записать область на видео (до 60 секунд): панель с прошлой
+                             областью и звуком, а в первый раз — выделение;
                              повторный запуск начинает запись, ещё один — останавливает
+      --new-area             вместе с --record — выделить новую область
+      --record-screen        то же, но без выделения: записать весь экран — тот, где
+                             курсор, а на Wayland выбранный в системном окне
       --settings             окно настроек: папки, имя файла, горячие клавиши
+      --check-update         окно обновления: есть ли новая версия, и поставить её
+      --update               то же без окна, из терминала
       --delay СЕК            задержка перед снимком
       --fullscreen           открыть файл на весь экран
       --early-exit           закрыться после копирования или сохранения
@@ -163,17 +170,30 @@ fn main() {
         settings_window();
         return;
     }
+    if args.contains("--check-update") {
+        update::window(args.contains("--when-idle")).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    if args.contains("--update") {
+        if let Err(e) = update::console() {
+            eprintln!("pometka: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Ok(Some(spec)) = args.opt_value_from_str::<_, String>("--recorder") {
         capture::make_dpi_aware();
         record::run(&spec);
         return;
     }
     let last = args.contains("--last");
+    let whole = args.contains("--record-screen");
+    let fresh = args.contains("--new-area");
     let pick: Option<String> = args.opt_value_from_str("--pick-area").unwrap_or(None);
     let goal = if pick.is_some() {
         record::PICK.store(true, std::sync::atomic::Ordering::Relaxed);
         app::Goal::Record
-    } else if args.contains("--record") {
+    } else if whole || args.contains("--record") {
         // Запись уже идёт — та же клавиша её останавливает.
         if record::stop_running() {
             return;
@@ -182,7 +202,7 @@ fn main() {
         // Wayland: область выбирают на кадре того потока, который пишется.
         #[cfg(target_os = "linux")]
         if linux::is_wayland() {
-            return wayrec::run(None);
+            return wayrec::run(None, whole, fresh);
         }
         app::Goal::Record
     } else if args.contains("--text") {
@@ -260,6 +280,7 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs_f32(d));
         }
         let desk = capture::capture_desktop().unwrap_or_else(|e| fail(&e));
+        update::after_shot();
         let (w, h) = desk.image.dimensions();
         early_exit = true;
         if !desk.overlay {
@@ -279,6 +300,21 @@ fn main() {
         desk.image
         }
     };
+
+    // Записать весь экран: выделять нечего, сразу панель записи.
+    if let (true, Some(ov)) = (whole, &overlay) {
+        let screen = ov.screen();
+        record::spawn(screen, screen, record::ONCE).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    // Область прошлого видео на том же экране — сразу панель с ней.
+    if let (app::Goal::Record, false, None, Some(ov)) = (&goal, fresh, &pick, &overlay) {
+        let last = ov.monitors.iter().map(|m| ov.desk(*m)).find_map(|m| Some((record::remembered(m)?, m)));
+        if let Some(((area, all), screen)) = last {
+            record::spawn(area, screen, if all { record::WHOLE } else { 0 }).unwrap_or_else(|e| fail(&e));
+            return;
+        }
+    }
 
     let (w, h) = img.dimensions();
     let mut vp = eframe::egui::ViewportBuilder::default()
@@ -358,7 +394,7 @@ fn settings_window() {
         .with_title("Pometka — настройки")
         .with_app_id("pometka")
         .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }))
-        .with_inner_size([540.0, 550.0])
+        .with_inner_size([540.0, if wayland() { 700.0 } else { 620.0 }])
         .with_resizable(false);
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     if let Err(e) = eframe::run_native("Pometka settings", native, Box::new(|cc| Ok(Box::new(settings::Window::new(cc))))) {

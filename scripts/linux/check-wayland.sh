@@ -12,7 +12,7 @@ if [[ "${2:-}" != inside ]]; then
   unset DISPLAY WAYLAND_DISPLAY PULSE_SERVER
   export XDG_RUNTIME_DIR=$dir/run XDG_CONFIG_HOME=$dir/cfg XDG_DATA_HOME=$dir/data XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
   export GSETTINGS_BACKEND=keyfile LIBGL_ALWAYS_SOFTWARE=1 POMETKA_CONFIG_DIR=$dir/pometka W=$dir
-  if timeout 100 dbus-run-session -- bash "$0" "$exe" inside 2>"$dir/log"; then rm -rf "$dir"; exit 0; fi
+  if timeout 100 dbus-run-session -- bash "$0" "$exe" inside 2>"$dir/log"; then rm -rf "$dir" 2>/dev/null || true; exit 0; fi
   echo "ОШИБКА. Журналы:"; tail -n 25 "$dir/log" "$dir"/*.txt; exit 1
 fi
 
@@ -41,15 +41,27 @@ window() { # дождаться окна с таким заголовком
   fail "не открылось окно «$1»"
 }
 
-# record ЗВУК МИКРОФОН ОСТАНОВКА [button] — записать область 640×360 и проверить файл;
-# button — кнопкой записи после выделения на обычном снимке, иначе командой --record
+# record ЗВУК МИКРОФОН ОСТАНОВКА СПОСОБ — записать и проверить файл. Способ: button — кнопкой после выделения
+# на обычном снимке, last — --record с запомненной областью, new — с новой, screen — весь экран
 record() {
   rm -f "$W"/video/*
   printf 'video_folder=%s/video\nsound=%s\nmic=%s\n' "$W" "$1" "$2" >"$W/pometka/settings.ini"
-  if [[ "${4:-}" == button ]]; then
+  local size=640,360
+  if [[ $4 == button ]]; then
     POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=0.3;record" "$exe" 2>"$W/pometka.txt" &
+  elif [[ $4 == new ]]; then
+    size=320,200
+    "$exe" --record --new-area 2>"$W/pometka.txt" &
+    window "1280×720"; sleep 0.7
+    # Выделить мышью: окно выбора — отдельный процесс.
+    js 'global.mouse.notify_absolute_motion(0, 100, 100); global.mouse.notify_button(0, 1, 1)' >/dev/null; sleep 0.2
+    for p in "200, 200" "420, 300"; do js "global.mouse.notify_absolute_motion(0, $p)" >/dev/null; sleep 0.1; done
+    js 'global.mouse.notify_button(0, 1, 0)' >/dev/null
+  elif [[ $4 == screen ]]; then
+    size=1280,720
+    "$exe" --record-screen 2>"$W/pometka.txt" &
   else
-    POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=1" "$exe" --record 2>"$W/pometka.txt" &
+    "$exe" --record 2>"$W/pometka.txt" &
   fi
   # Экран спрашивают один раз, дальше выбор запомнен.
   if [[ ! -s $W/pometka/screencast-token ]]; then window "Share Screen"; sleep 1; click 922 149; fi
@@ -59,10 +71,10 @@ record() {
   for _ in $(seq 30); do sleep 0.2; grep -q 'pometka: видео' "$W/pometka.txt" && break; done
   pkill -f "^$exe" || fail "программа вышла раньше времени"
   f=$(ls "$W"/video/*.mp4) || fail "нет файла"
-  [[ $(ffprobe -v error -select_streams v -show_entries stream=codec_name,width,height -of csv=p=0 "$f") == h264,640,360 ]] || fail "не то видео"
+  [[ $(ffprobe -v error -select_streams v -show_entries stream=codec_name,width,height -of csv=p=0 "$f") == "h264,$size" ]] || fail "не то видео"
   ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" | awk '{exit !($1 > 3 && $1 < 7)}' || fail "не та длительность"
   tone 440 "$1"; tone 1500 "$2"
-  echo "Записано: звук компьютера $1, микрофон $2, остановка $3 ${4:-}"
+  echo "Записано: звук компьютера $1, микрофон $2, остановка $3, $4"
 }
 tone() { # тон слышен, когда источник включён, и не слышен, когда выключен
   local v
@@ -73,6 +85,6 @@ tone() { # тон слышен, когда источник включён, и �
 store=org.freedesktop.impl.portal.PermissionStore
 gdbus call --session -d $store -o /org/freedesktop/impl/portal/PermissionStore -m $store.SetPermission screenshot true screenshot "" "['yes']" >/dev/null
 record 1 1 key button
-record 1 0 icon
-record 0 1 key
-record 0 0 key
+record 1 0 icon last
+record 0 1 key new
+record 0 0 key screen

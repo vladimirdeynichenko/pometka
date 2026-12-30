@@ -69,6 +69,23 @@ impl Overlay {
     fn monitor_at(&self, p: Pos2) -> Option<Rect> {
         self.monitors.iter().copied().find(|m| m.contains(p))
     }
+
+    /// Прямоугольник снимка — в координаты рабочего стола. На Mac окна и запись считают
+    /// в пунктах, снимок — в пикселях.
+    pub fn desk(&self, r: Rect) -> crate::record::Area {
+        #[cfg(target_os = "macos")]
+        let k = crate::macos::overlay_points(self.size.0, self.size.1, self.origin).0 / self.size.0 as f32;
+        #[cfg(not(target_os = "macos"))]
+        let k = 1.0;
+        let at = |v: f32, o: i32| (v * k).round() as i32 + o;
+        [at(r.min.x, self.origin.0), at(r.min.y, self.origin.1), (r.width() * k).round() as i32, (r.height() * k).round() as i32]
+    }
+
+    /// Весь экран под курсором, в координатах рабочего стола.
+    pub fn screen(&self) -> crate::record::Area {
+        let all = Rect::from_min_size(Pos2::ZERO, vec2(self.size.0 as f32, self.size.1 as f32));
+        self.desk(self.monitor_at(self.cursor).or(self.monitors.first().copied()).unwrap_or(all))
+    }
 }
 
 struct CropEdit {
@@ -130,6 +147,8 @@ pub struct App {
     draft: Option<Annotation>,
     crop_draft: Option<(Pos2, Pos2)>,
     crop_edit: Option<CropEdit>,
+    /// Область до кнопки «Весь экран»: второе нажатие её возвращает.
+    before_screen: Option<Rect>,
     overlay: Option<Overlay>,
     /// HWND окна (обновляется каждый кадр) — чтобы прятать оверлей до системных диалогов.
     hwnd: Option<isize>,
@@ -224,6 +243,7 @@ impl App {
             draft: None,
             crop_draft: None,
             crop_edit: None,
+            before_screen: None,
             overlay: opts.overlay.take(),
             hwnd: None,
             #[cfg(target_os = "linux")]
@@ -509,16 +529,7 @@ impl App {
             return;
         };
         let m = ov.monitor_at(c.center()).unwrap_or(Rect::from_min_size(Pos2::ZERO, self.image_size()));
-        // На Mac окна и запись считают в пунктах, снимок — в пикселях.
-        #[cfg(target_os = "macos")]
-        let k = crate::macos::overlay_points(ov.size.0, ov.size.1, ov.origin).0 / ov.size.0 as f32;
-        #[cfg(not(target_os = "macos"))]
-        let k = 1.0;
-        let desk = |r: Rect| {
-            let at = |v: f32, o: i32| (v * k).round() as i32 + o;
-            [at(r.min.x, ov.origin.0), at(r.min.y, ov.origin.1), (r.width() * k).round() as i32, (r.height() * k).round() as i32]
-        };
-        match crate::record::spawn(desk(c), desk(m)) {
+        match crate::record::spawn(ov.desk(c), ov.desk(m), 0) {
             Ok(()) => {
                 self.remember_area();
                 self.overlay_hide();
@@ -1012,6 +1023,25 @@ impl App {
         }
     }
 
+    /// Экран, на котором стоит выделение (его середина).
+    fn crop_screen(&self) -> Option<Rect> {
+        self.overlay.as_ref()?.monitor_at(self.st.crop?.center())
+    }
+
+    /// Заменить область целым экраном, а повторно — вернуть её.
+    pub fn whole_screen(&mut self) {
+        let (Some(screen), Some(c)) = (self.crop_screen(), self.st.crop) else { return };
+        let to = if c == screen {
+            let Some(b) = self.before_screen.take() else { return };
+            b
+        } else {
+            self.before_screen = Some(c);
+            screen
+        };
+        self.push_undo();
+        self.st.crop = Some(to);
+    }
+
     fn nudge_crop(&mut self, d: Vec2, resize: bool) {
         let Some(c) = self.st.crop else { return };
         let size = self.image_size();
@@ -1336,6 +1366,9 @@ impl App {
             if act(Modifiers::NONE, Key::L) {
                 self.use_last_area();
             }
+            if act(Modifiers::NONE, Key::W) {
+                self.whole_screen();
+            }
             // Стрелки — сдвиг выделения на 1 px, Shift+стрелки — размер.
             for (k, d) in [(Key::ArrowLeft, vec2(-1.0, 0.0)), (Key::ArrowRight, vec2(1.0, 0.0)), (Key::ArrowUp, vec2(0.0, -1.0)), (Key::ArrowDown, vec2(0.0, 1.0))] {
                 if act(Modifiers::SHIFT, k) {
@@ -1580,7 +1613,7 @@ impl App {
                 let hint = match self.opts.goal {
                     Goal::Shot => format!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  O — текст  ·  V — видео  ·  Esc — выход"),
                     Goal::Text => format!("Выделите текст или QR-код: он сразу попадёт в буфер обмена{last}  ·  Esc — выход"),
-                    Goal::Record => format!("Выделите область для видео до {} секунд, потом выберите звук и нажмите «Начать»{last}  ·  Esc — выход", crate::record::LIMIT),
+                    Goal::Record => format!("Выделите область мышью  ·  клик — весь этот экран  ·  дальше звук и «Начать», до {} секунд{last}  ·  Esc — выход", crate::record::LIMIT),
                 };
                 let g = painter.layout_no_wrap(hint, FontId::proportional(16.0), Color32::WHITE);
                 let r = Rect::from_center_size(sm.center(), g.size() + vec2(24.0, 16.0));
@@ -1728,6 +1761,13 @@ impl App {
         }
         if action_button(ui, Action::Hide, false, free, "Скрыть почту, телефоны, карты и ключи — H") {
             self.hide_private();
+        }
+        if let Some(screen) = self.crop_screen() {
+            let whole = self.st.crop == Some(screen);
+            let tip = if whole && self.before_screen.is_some() { "Вернуть прежнюю область — W" } else { "Выделить весь этот экран — W" };
+            if action_button(ui, Action::Screen, whole, !whole || self.before_screen.is_some(), tip) {
+                self.whole_screen();
+            }
         }
         if self.overlay.is_some() && action_button(ui, Action::Record, false, true, &format!("Записать область на видео, до {} секунд — V", crate::record::LIMIT)) {
             self.record();
@@ -1940,7 +1980,7 @@ fn window_handle(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
-fn copy_text(s: &str) -> Result<(), String> {
+pub fn copy_text(s: &str) -> Result<(), String> {
     // Проверка без замены того, что лежит в буфере обмена.
     if let Some(p) = std::env::var_os("POMETKA_CLIP_FILE") {
         return std::fs::write(p, s).map_err(|e| e.to_string());

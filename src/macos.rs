@@ -26,6 +26,7 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 
 use crate::capture::Desktop;
+use crate::macrec::{CgRect, Point, Size};
 use crate::settings::{Hotkey, Settings};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -163,6 +164,45 @@ pub fn show_window(view: isize) {
     focus_window(view);
 }
 
+/// Красная рамка толщиной `t` снаружи области: четыре узких окна, которые пропускают щелчки.
+/// Координаты — пункты от левого верхнего угла главного экрана. Только из главного потока.
+pub fn show_frame([x, y, w, h]: [i32; 4], t: i32) -> Vec<isize> {
+    // Cocoa считает снизу вверх от нижнего края главного экрана.
+    let top = CGDisplay::main().bounds().size.height;
+    let sides = [(x - t, y - t, w + 2 * t, t), (x - t, y + h, w + 2 * t, t), (x - t, y, t, h), (x + w, y, t, h)];
+    sides
+        .into_iter()
+        .filter_map(|(x, y, w, h)| unsafe {
+            let rect = CgRect(Point(x as f64, top - (y + h) as f64), Size(w as f64, h as f64));
+            let win: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            // без заголовка, с буфером
+            let win: *mut AnyObject = msg_send![win, initWithContentRect: rect, styleMask: 0usize, backing: 2usize, defer: false];
+            if win.is_null() {
+                return None;
+            }
+            let red: *mut AnyObject = msg_send![class!(NSColor), colorWithSRGBRed: 0.9f64, green: 0.11f64, blue: 0.14f64, alpha: 1.0f64];
+            let _: () = msg_send![win, setReleasedWhenClosed: false];
+            let _: () = msg_send![win, setHasShadow: false];
+            let _: () = msg_send![win, setBackgroundColor: red];
+            let _: () = msg_send![win, setIgnoresMouseEvents: true];
+            let _: () = msg_send![win, setLevel: 25isize]; // выше обычных окон и строки меню
+            let _: () = msg_send![win, orderFrontRegardless];
+            Some(win as isize)
+        })
+        .collect()
+}
+
+pub fn hide_frame(wins: &[isize]) {
+    for win in wins {
+        unsafe {
+            let win = *win as *mut AnyObject;
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![win, orderOut: nil];
+            let _: () = msg_send![win, release];
+        }
+    }
+}
+
 // ---------- Фоновый режим ----------
 
 fn pid_file() -> PathBuf {
@@ -198,8 +238,25 @@ pub fn quit() {
 
 /// Окно настроек сохранило новые клавиши — перезапустить фоновый процесс, если он работает.
 pub fn reload() {
-    if !tray_running() {
+    if !stop_tray() {
         return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--tray").env_remove("POMETKA_APP").spawn();
+    }
+}
+
+/// Программу заменили новой версией — перезапустить значок в строке меню, если он был.
+pub fn restart_app(app: &std::path::Path) {
+    if stop_tray() {
+        let _ = std::process::Command::new("open").arg("-n").arg(app).status();
+    }
+}
+
+/// Закрыть фоновый процесс и дождаться этого; false — он не работал.
+fn stop_tray() -> bool {
+    if !tray_running() {
+        return false;
     }
     let pid = std::fs::read_to_string(pid_file()).ok().and_then(|p| p.trim().parse::<i32>().ok());
     quit();
@@ -209,9 +266,7 @@ pub fn reload() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--tray").env_remove("POMETKA_APP").spawn();
-    }
+    true
 }
 
 fn mac_key(h: &Hotkey) -> Option<global_hotkey::hotkey::HotKey> {
@@ -281,6 +336,7 @@ struct Tray {
     repeat_id: Option<u32>,
     text_id: Option<u32>,
     record_id: Option<u32>,
+    screen_id: Option<u32>,
     _hotkeys: Option<global_hotkey::GlobalHotKeyManager>,
     child: Option<std::process::Child>,
 }
@@ -309,7 +365,7 @@ impl Tray {
 
     fn poll(&mut self, el: &winit::event_loop::ActiveEventLoop) {
         while let Ok(e) = global_hotkey::GlobalHotKeyEvent::receiver().try_recv() {
-            let keys = [(self.hotkey_id, ""), (self.repeat_id, "--last"), (self.text_id, "--text"), (self.record_id, "--record")];
+            let keys = [(self.hotkey_id, ""), (self.repeat_id, "--last"), (self.text_id, "--text"), (self.record_id, "--record"), (self.screen_id, "--record-screen")];
             if let (Some((_, arg)), global_hotkey::HotKeyState::Pressed) = (keys.into_iter().find(|(id, _)| *id == Some(e.id)), e.state) {
                 self.launch(false, arg);
             }
@@ -323,6 +379,10 @@ impl Tray {
                 self.launch(true, "--text");
             } else if e.id == "record" {
                 self.launch(true, "--record");
+            } else if e.id == "record_screen" {
+                self.launch(true, "--record-screen");
+            } else if e.id == "update" {
+                let _ = crate::settings::open_self("--check-update");
             } else if e.id == self.settings_id {
                 let _ = crate::settings::open_window();
             } else if e.id == *self.auto_item.id() {
@@ -361,9 +421,11 @@ fn build_icon(t: &Tray) -> Option<tray_icon::TrayIcon> {
     let last = MenuItem::with_id(t.last_id.clone(), title("Снимок прошлой области", &t.settings.repeat), true, None);
     let text = MenuItem::with_id("text", title("Скопировать текст или QR-код", &t.settings.text), true, None);
     let record = MenuItem::with_id("record", title("Записать область на видео", &t.settings.record), true, None);
+    let screen = MenuItem::with_id("record_screen", title("Записать весь экран на видео", &t.settings.record_screen), true, None);
     let set = MenuItem::with_id(t.settings_id.clone(), "Настройки…", true, None);
+    let update = MenuItem::with_id("update", "Проверить обновления", true, None);
     let quit = MenuItem::with_id(t.quit_id.clone(), "Выход", true, None);
-    let _ = menu.append_items(&[&shot, &last, &text, &record, &PredefinedMenuItem::separator(), &set, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[&shot, &last, &text, &record, &screen, &PredefinedMenuItem::separator(), &set, &update, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
     let n = 44;
     let icon = tray_icon::Icon::from_rgba(crate::icon::render(n), n as u32, n as u32).ok()?;
     tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(title("Pometka", &t.settings.hotkey)).with_icon(icon).build().ok()
@@ -393,6 +455,7 @@ pub fn run() -> Result<(), String> {
     };
     let (hotkey_id, repeat_id) = (register(&settings.hotkey), register(&settings.repeat));
     let (text_id, record_id) = (register(&settings.text), register(&settings.record));
+    let screen_id = register(&settings.record_screen);
     let mut tray = Tray {
         _icon: None,
         shot_id: tray_icon::menu::MenuId::new("shot"),
@@ -405,6 +468,7 @@ pub fn run() -> Result<(), String> {
         repeat_id,
         text_id,
         record_id,
+        screen_id,
         _hotkeys: manager,
         child: None,
     };

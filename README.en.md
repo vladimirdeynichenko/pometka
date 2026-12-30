@@ -28,6 +28,18 @@ and ships as a single file with no browser engine and no background services.
   <img src="docs/screenshots/detail.webp" alt="Pometka: a selected area with annotations and toolbars" width="100%">
 </p>
 
+## New in 0.8.0
+
+### Updates from inside the app
+When a new version is out, Pometka shows what changed and installs it when you click **Обновить** (Update).
+It checks once a day after a screenshot: it asks GitHub for the latest version number and sends nothing about you.
+You can turn this off in the settings, or check right away from the icon menu (Windows and Mac), the settings or with `pometka --update`.
+
+### Video with your previous choices
+The video hotkey opens the panel with the previous area and sound already set, so you only press **Начать** (Start).
+Two new buttons: the **dashed frame** picks another area, the **monitor** switches to the whole screen and back.
+Recording the whole screen is also a separate command that can have its own hotkey.
+
 ## New in 0.6.0
 
 ### Text from the screen, straight to the clipboard
@@ -49,7 +61,7 @@ Recognition can miss something, so look the picture over before you send it.
 ### Record an area
 Press **Ctrl+Alt+Print Screen** (**⌘⇧8** on a Mac), select an area, and a small panel appears. Choose the sound and press **Начать** (Start):
 Pometka records up to 60 seconds, cursor included. The panel then shows the time, stop and cancel. The same hotkey also starts and stops it.
-On Windows and Linux a red frame marks the recorded area.
+A red frame marks the recorded area (on Wayland it is marked on a small picture of the screen).
 
 **Sound** has two buttons on the same panel, to be set before you start: the speaker is what the computer plays, the microphone is your voice.
 On Windows you can also switch them while recording. A Mac records the microphone only.
@@ -165,8 +177,8 @@ Text capture needs Tesseract; on Ubuntu and Debian: `sudo apt install tesseract-
 - Fedora: `sudo dnf install gstreamer1 pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264`
 
 On Wayland the system asks which screen to share the first time. Keep "Remember this selection" on and it will not ask again.
-Pometka shows no windows while recording, so they never end up in the video. To stop, run `pometka --record` again
-(bind it to a key), click the system recording indicator in the top bar or, on GNOME, use the button in the notification.
+Pometka shows no windows while recording, so they never end up in the video. To stop, run `pometka --record` or `pometka --record-screen` again
+(bind them to keys, the Pometka settings explain how), click the system recording indicator in the top bar or, on GNOME, use the button in the notification.
 Recording stops by itself after 60 seconds.
 
 ### macOS 11 and later
@@ -198,7 +210,7 @@ The app is not notarized by Apple yet, so open it the first time with right-clic
 | Pixelate | X | | Paste image | Ctrl+V |
 | Color picker | K | | Last area | L |
 | Hide personal data | H | | Copy text and QR | O |
-| | | | Record video | V |
+| Whole screen instead of the area | W | | Record video | V |
 
 The interface is in Russian for now.
 
@@ -210,8 +222,11 @@ pometka -f image.png        open a file in the editor (-f - reads stdin)
 pometka -o PATTERN          file name for Ctrl+S, strftime: pometka-%Y-%m-%d_%H-%M-%S.png
 pometka --last              capture with the last area already selected
 pometka --text              copy text and QR codes from an area
-pometka --record            record an area; run again to start, once more to stop
+pometka --record            record the previous area; run again to start, once more to stop
+pometka --record --new-area record a new area
+pometka --record-screen     record the whole screen
 pometka --settings          settings window
+pometka --check-update      update window; --update updates without it
 pometka --delay 3           capture after 3 seconds
 pometka --tray              background mode: Print Screen, ⌘⇧2 on a Mac
 pometka --quit-tray         stop background mode

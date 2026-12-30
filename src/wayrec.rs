@@ -443,21 +443,32 @@ fn window(args: &[&std::ffi::OsStr]) -> Option<Vec<i32>> {
     (!v.is_empty()).then_some(v)
 }
 
-/// Записать видео. `from` — область, уже выбранная на снимке, и размер этого снимка.
-pub fn run(from: Option<(Area, [i32; 2])>) {
+/// Записать видео. `from` — область, уже выбранная на снимке, и размер этого снимка;
+/// `whole` — весь экран, без выбора области; `fresh` — не предлагать область прошлого видео.
+pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     let codecs = codecs().unwrap_or_else(|e| crate::fail(&e));
     let screens = outputs::list();
     let from = from.and_then(|(a, of)| locate(a, of, &screens));
     let open = || Cast::open(from.map(|f| f.0)).unwrap_or_else(|e| crate::fail(&e));
-    let Some(mut cast) = open() else { return };
+    // Экран ещё не запомнен — система сейчас спросит. Уведомление не требует щелчка
+    // и убирается вместе с системным окном.
+    let saved = token_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let hint = token_for(&saved, from.map(|f| f.0)).is_none().then(|| {
+        Note::show("Какой экран записывать?", "Выберите его в системном окне и отметьте «Запомнить» или похожий пункт: тогда система больше не спросит.", &[], false)
+    });
+    let first = open();
+    hint.flatten().map(Note::close);
+    let Some(mut cast) = first else { return };
     // Экран один или портал назвал именно тот, где выделена область. Положение сравнивается
     // без размера: некоторые порталы дают размер в точках, а не с учётом масштаба.
     let same = |c: &Cast, want: Area| screens.len() == 1 || (c.screen[2] > 0 && c.screen[..2] == want[..2]);
     if from.is_some_and(|f| cast.screen[2] > 0 && !same(&cast, f.0)) {
         // Выбран другой экран: объяснить и спросить ещё раз.
         let _ = pollster::block_on(cast.session.close());
-        let _ = Note::show("Выбран другой экран", "Область выделена на другом экране. Выберите в системном окне тот, где она находится.", &[], false);
-        match open() {
+        let note = Note::show("Выбран другой экран", "Область выделена на другом экране. Выберите в системном окне тот, где она находится.", &[], false);
+        let second = open();
+        note.map(Note::close);
+        match second {
             Some(c) => cast = c,
             None => return,
         }
@@ -465,14 +476,38 @@ pub fn run(from: Option<(Area, [i32; 2])>) {
     let png = cast.frame().unwrap_or_else(|e| crate::fail(&e));
     let size = image::image_dimensions(&png).map(|(w, h)| [w as i32, h as i32]);
     let size = size.unwrap_or_else(|e| crate::fail(&format!("не читается кадр экрана: {e}")));
+    let full = [0, 0, size[0], size[1]];
+    // Области запоминаются в координатах рабочего стола, как на X11.
+    let [ox, oy, ..] = cast.screen;
+    let (screen, moved) = ([ox, oy, size[0], size[1]], |[x, y, w, h]: Area, k: i32| [x + k * ox, y + k * oy, w, h]);
+    let (mut all, mut keep) = (false, !whole);
     // Снова не тот экран или портал его не назвал — область выбирают на самом потоке.
-    let area = match from.filter(|f| same(&cast, f.0)) {
+    let mut area = match from.filter(|f| same(&cast, f.0)) {
         Some(f) => Some(on_stream(f.1, size)),
-        None => window(&["--pick-area".as_ref(), png.as_os_str()]).and_then(|v| v.try_into().ok()),
+        None if whole => Some(full),
+        None if fresh || from.is_some() => None,
+        None => crate::record::remembered(screen).map(|(a, w)| {
+            all = w;
+            moved(a, -1)
+        }),
+    };
+    let (area, on) = loop {
+        let Some(part) = area.or_else(|| window(&["--pick-area".as_ref(), png.as_os_str()]).and_then(|v| v.try_into().ok())) else { break (None, vec![]) };
+        let spec = part.iter().chain(&full).chain(&[all as i32]).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        let Some(on) = window(&["--recorder".as_ref(), format!("ask:{spec}").as_ref()]) else { break (None, vec![]) };
+        if on.get(3) == Some(&1) {
+            // На панели попросили другую область.
+            (area, all, keep) = (None, false, true);
+            continue;
+        }
+        all = on.get(2) == Some(&1);
+        if keep {
+            crate::record::remember(moved(part, 1), screen, all);
+        }
+        break (Some(if all { full } else { part }), on);
     };
     let _ = std::fs::remove_file(&png);
     let Some(area) = area else { return };
-    let Some(on) = window(&["--recorder".as_ref(), "ask".as_ref()]) else { return };
     let mut on = [on.first() == Some(&1), on.get(1) == Some(&1)];
     let mut warn = "";
     if codecs.audio.is_none() && on != [false; 2] {

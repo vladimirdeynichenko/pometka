@@ -26,6 +26,18 @@ jobs:
           RUSTFLAGS: -D warnings
       - name: Тесты
         run: cargo test --release
+      - name: Обновление (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/linux/package.sh
+          python3 scripts/check-update.py dist/*.tar.gz target/release/pometka
+      - name: Обновление (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q '/DBinDir=..\target\release' installer\pometka.iss
+          python scripts/check-update.py (Get-Item dist\*.exe).FullName
 
   # Запись видео в настоящем GNOME с виртуальным монитором.
   wayland:

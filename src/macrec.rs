@@ -28,19 +28,19 @@ static DONE: Mutex<Option<String>> = Mutex::new(None);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Point(f64, f64);
+pub struct Point(pub f64, pub f64);
 unsafe impl Encode for Point {
     const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Size(f64, f64);
+pub struct Size(pub f64, pub f64);
 unsafe impl Encode for Size {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CgRect(Point, Size);
+pub struct CgRect(pub Point, pub Size);
 unsafe impl Encode for CgRect {
     const ENCODING: Encoding = Encoding::Struct("CGRect", &[Point::ENCODING, Size::ENCODING]);
 }

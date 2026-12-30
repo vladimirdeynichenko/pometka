@@ -23,9 +23,10 @@ use crate::toolicons::{action_button, paint_action, Action};
 /// Предел длительности в секундах.
 pub const LIMIT: u32 = 60;
 pub const FPS: u32 = 30;
-const PANEL: egui::Vec2 = egui::vec2(372.0, 44.0);
-/// Прибавка для строки о том, как остановить запись, когда панели во время неё нет.
-const ASK: egui::Vec2 = egui::vec2(48.0, 26.0);
+const PANEL: egui::Vec2 = egui::vec2(440.0, 44.0);
+/// Прибавка на Wayland: там панели и рамки во время записи нет, поэтому область показана
+/// на уменьшенном кадре, а рядом написано, как остановить.
+const ASK: egui::Vec2 = egui::vec2(0.0, 112.0);
 
 /// Область: x, y, ширина, высота в координатах рабочего стола.
 pub type Area = [i32; 4];
@@ -38,7 +39,31 @@ pub fn check() -> Result<(), String> {
 /// Окно открыто только для выбора области (`--pick-area`): ответ — в stdout.
 pub static PICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn spawn(area: Area, monitor: Area) -> Result<(), String> {
+/// Последнее число задания панели: начать со всего экрана вместо области…
+pub const WHOLE: i32 = 1;
+/// …и не запоминать выбор (отдельная команда записи экрана).
+pub const ONCE: i32 = 2;
+
+/// Область прошлого видео на этом экране и был ли вместо неё выбран весь экран.
+pub fn remembered(screen: Area) -> Option<(Area, bool)> {
+    let m = crate::settings::read("video.ini");
+    let get = |k: &str| -> Option<Area> { m.get(k)?.split(',').filter_map(|n| n.parse().ok()).collect::<Vec<i32>>().try_into().ok() };
+    let area = get("area")?;
+    (get("screen")? == screen && fits(area, screen)).then(|| (area, m.get("whole").is_some_and(|w| w == "1")))
+}
+
+fn fits([x, y, w, h]: Area, [mx, my, mw, mh]: Area) -> bool {
+    w >= 64 && h >= 64 && x >= mx && y >= my && x + w <= mx + mw && y + h <= my + mh
+}
+
+pub fn remember(area: Area, screen: Area, whole: bool) {
+    let list = |a: Area| a.map(|v| v.to_string()).join(",");
+    if let Err(e) = crate::settings::write("video.ini", &[("area", list(area)), ("screen", list(screen)), ("whole", (whole as u8).to_string())]) {
+        eprintln!("pometka: {e}");
+    }
+}
+
+pub fn spawn(area: Area, monitor: Area, flags: i32) -> Result<(), String> {
     if area[2] < 64 || area[3] < 64 {
         return Err("Для видео нужна область не меньше 64×64".into());
     }
@@ -48,7 +73,7 @@ pub fn spawn(area: Area, monitor: Area) -> Result<(), String> {
     }
     check()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let spec = area.iter().chain(&monitor).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+    let spec = area.iter().chain(&monitor).chain(&[flags]).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
     std::process::Command::new(exe).args(["--recorder", &spec]).env_remove("POMETKA_SCRIPT").spawn().map(|_| ()).map_err(|e| format!("Запись не запускается: {e}"))
 }
 
@@ -59,12 +84,16 @@ pub fn mark(ext: &str) -> PathBuf {
     dir.join(format!("pometka-recording.{ext}"))
 }
 
-/// Если панель записи уже открыта — попросить её начать запись, а идущую — закончить.
-pub fn stop_running() -> bool {
+/// Панель записи открыта или запись идёт.
+pub fn busy() -> bool {
     // Открытая панель обновляет свой файл каждую секунду (непустой: запись нуля байт
     // в Windows не меняет время файла).
-    let fresh = std::fs::metadata(mark("on")).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |d| d < Duration::from_secs(3)));
-    fresh && std::fs::write(mark("stop"), b"").is_ok()
+    std::fs::metadata(mark("on")).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |d| d < Duration::from_secs(3)))
+}
+
+/// Если панель записи уже открыта — попросить её начать запись, а идущую — закончить.
+pub fn stop_running() -> bool {
+    busy() && std::fs::write(mark("stop"), b"").is_ok()
 }
 
 // ---------- Панель ----------
@@ -80,6 +109,13 @@ enum Stage {
 
 struct Panel {
     area: Area,
+    /// Выделенная область и весь экран; None — выбран сразу весь экран, менять нечего.
+    swap: Option<[Area; 2]>,
+    screen: Area,
+    /// Запомнить эту область для следующего видео.
+    keep: bool,
+    /// Кадр экрана для уменьшенной картинки (Wayland).
+    preview: Option<egui::TextureHandle>,
     rec: Option<engine::Rec>,
     border: Option<engine::Border>,
     path: PathBuf,
@@ -109,13 +145,15 @@ pub fn new_file() -> (PathBuf, PathBuf) {
 }
 
 pub fn run(spec: &str) {
-    let ask = spec == "ask";
-    let spec = if ask { "0,0,0,0,0,0,0,0" } else { spec };
+    // «ask:» — только спросить: область и экран в точках потока, картинка экрана в файле.
+    let ask = spec.starts_with("ask:");
+    let spec = spec.trim_start_matches("ask:");
     let v: Vec<i32> = spec.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-    let [x, y, w, h, mx, my, mw, mh] = v[..] else { crate::fail("неверная область записи") };
+    let flags = v.get(8).copied().unwrap_or(0);
+    let Some(&[x, y, w, h, mx, my, mw, mh]) = v.get(..8) else { crate::fail("неверная область записи") };
     #[cfg(target_os = "linux")]
     if !ask && crate::linux::is_wayland() {
-        return crate::wayrec::run(Some(([x, y, w, h], [mw, mh])));
+        return crate::wayrec::run(Some(([x, y, w, h], [mw, mh])), false, false);
     }
     let set = crate::settings::Settings::load();
     let on = [set.sound, set.mic];
@@ -146,11 +184,18 @@ pub fn run(spec: &str) {
             cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
             let _ = std::fs::remove_file(mark("stop"));
             let _ = std::fs::write(mark("on"), b"1");
-            let area = [x, y, w, h];
+            let (part, screen) = ([x, y, w, h], [mx, my, mw, mh]);
+            let swap = (part != screen).then_some([part, screen]);
+            let area = if flags & WHOLE != 0 { screen } else { part };
+            let preview = image::open(mark("png")).ok().filter(|_| ask).map(|i| {
+                let i = i.thumbnail(480, 270).to_rgba8();
+                let size = [i.width() as usize, i.height() as usize];
+                cc.egui_ctx.load_texture("frame", egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw()), Default::default())
+            });
             let flips = std::env::var("POMETKA_RECORD_FLIP").unwrap_or_default();
             let flips = flips.split(',').filter_map(|s| s.split_once(':')).filter_map(|(t, i)| Some((t.parse().ok()?, i.parse().ok().filter(|i| *i < 2)?))).collect();
             let shot = std::env::var_os("POMETKA_RECORD_SHOT").map(PathBuf::from);
-            Ok(Box::new(Panel { area, ask, rec: None, border: if ask { None } else { engine::Border::new(area) }, path: PathBuf::new(), stage: Stage::Ready, at, frames: 0, beat: Instant::now(), on, note: None, shot, shot_rec: false, flips }))
+            Ok(Box::new(Panel { area, swap, screen, keep: flags & ONCE == 0, preview, ask, rec: None, border: if ask { None } else { engine::Border::new(area) }, path: PathBuf::new(), stage: Stage::Ready, at, frames: 0, beat: Instant::now(), on, note: None, shot, shot_rec: false, flips }))
         }),
     );
     let _ = std::fs::remove_file(mark("on"));
@@ -176,8 +221,10 @@ fn place(area: Rect, mon: Rect, size: egui::Vec2) -> Pos2 {
 impl Panel {
     fn begin(&mut self) {
         if self.ask {
-            println!("{},{}", self.on[0] as u8, self.on[1] as u8);
-            self.leave();
+            self.answer(false);
+        }
+        if self.keep {
+            remember(self.swap.map_or(self.area, |s| s[0]), self.screen, self.whole());
         }
         self.path = new_file().1;
         match engine::Rec::start(self.area, &self.path, self.on) {
@@ -188,6 +235,47 @@ impl Panel {
             }
         }
         self.stage = Stage::Recording;
+    }
+
+    /// Wayland: ответ ждёт процесс записи — звук, микрофон, весь ли экран, выбрать ли область заново.
+    fn answer(&self, again: bool) -> ! {
+        println!("{},{},{},{}", self.on[0] as u8, self.on[1] as u8, self.whole() as u8, again as u8);
+        self.leave()
+    }
+
+    /// Закрыть панель и выделить другую область.
+    fn choose_area(&self) -> ! {
+        if self.ask {
+            self.answer(true);
+        }
+        let _ = std::fs::remove_file(mark("on"));
+        // Пауза, чтобы панель и рамка не попали в снимок.
+        let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["--record", "--new-area", "--delay", "0.3"]).spawn());
+        if let Err(e) = again {
+            crate::fail(&e.to_string());
+        }
+        self.leave()
+    }
+
+    /// Уменьшенный экран с обведённой областью и подсказка, как остановить.
+    fn preview(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(t) = &self.preview {
+                let k = (150.0 / t.size_vec2().x).min(90.0 / t.size_vec2().y);
+                let (r, _) = ui.allocate_exact_size(t.size_vec2() * k, egui::Sense::hover());
+                ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_gray(150));
+                let to = |x: i32, y: i32| r.min + vec2(x as f32 / self.screen[2] as f32, y as f32 / self.screen[3] as f32) * r.size();
+                let [x, y, w, h] = self.area;
+                let part = Rect::from_min_max(to(x, y), to(x + w, y + h));
+                ui.painter().rect_stroke(part.shrink(1.0), 1.0f32, egui::Stroke::new(2.0f32, Color32::from_rgb(0xe5, 0x1c, 0x23)));
+            }
+            ui.vertical(|ui| {
+                let [_, _, w, h] = self.area;
+                let what = if self.area == self.screen { "Весь экран" } else { "Область" };
+                ui.label(format!("{what}  {w}×{h}"));
+                ui.label(RichText::new("Остановить: снова запустить запись или нажать значок записи на панели системы").size(12.0).color(Color32::from_gray(170)));
+            });
+        });
     }
 
     /// Закрыть панель, ничего не записав.
@@ -201,6 +289,20 @@ impl Panel {
             rec.stop();
             self.stage = Stage::Ending(cancel);
             let _ = std::fs::remove_file(mark("on"));
+        }
+    }
+
+    /// Писать весь экран вместо выделенной области.
+    fn whole(&self) -> bool {
+        self.swap.is_some_and(|s| self.area == s[1])
+    }
+
+    fn swap_area(&mut self) {
+        let Some(s) = self.swap else { return };
+        self.area = s[!self.whole() as usize];
+        if !self.ask {
+            self.border = None; // прежняя рамка убирается до новой
+            self.border = engine::Border::new(self.area);
         }
     }
 
@@ -280,9 +382,7 @@ impl eframe::App for Panel {
         self.note.take_if(|n| n.1.elapsed() > Duration::from_secs(4));
 
         if self.ask {
-            egui::TopBottomPanel::bottom("stop").show_separator_line(false).exact_height(ASK.y).show(ctx, |ui| {
-                ui.label(RichText::new("Остановить: снова запустить запись или значок записи на панели").size(12.0).color(Color32::from_gray(170)));
-            });
+            egui::TopBottomPanel::bottom("stop").show_separator_line(false).exact_height(ASK.y).show(ctx, |ui| self.preview(ui));
         }
         let frame = egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10.0, 8.0));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
@@ -290,11 +390,17 @@ impl eframe::App for Panel {
                 Stage::Ready => {
                     let (mut start, mut leave) = (false, false);
                     let mut flip = None;
+                    let (mut swap, mut other) = (false, false);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         leave = action_button(ui, Action::Cancel, false, true, "Закрыть без записи (Esc)");
                         start = start_button(ui);
                         ui.add_space(4.0);
                         flip = self.sound_buttons(ui);
+                        if self.swap.is_some() {
+                            let tip = if self.whole() { "Записать выделенную область" } else { "Записать весь экран" };
+                            swap = action_button(ui, Action::Screen, self.whole(), true, tip);
+                        }
+                        other = action_button(ui, Action::Area, false, true, "Выбрать другую область");
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let what = match [self.on[0] && engine::SYSTEM_SOUND, self.on[1]] {
                                 [true, true] => "Звук и микрофон",
@@ -307,6 +413,12 @@ impl eframe::App for Panel {
                     });
                     if let Some(i) = flip {
                         self.toggle(i);
+                    }
+                    if other {
+                        self.choose_area();
+                    }
+                    if swap {
+                        self.swap_area();
                     }
                     if leave || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.leave();
@@ -996,12 +1108,18 @@ mod engine {
         crate::macos::screen_access()
     }
 
-    /// На Mac рамки пока нет.
-    pub struct Border;
+    /// Красная рамка снаружи области: четыре узких окна.
+    pub struct Border(Vec<isize>);
 
     impl Border {
-        pub fn new(_: Area) -> Option<Border> {
-            None
+        pub fn new(area: Area) -> Option<Border> {
+            Some(Border(crate::macos::show_frame(area, 3)))
+        }
+    }
+
+    impl Drop for Border {
+        fn drop(&mut self) {
+            crate::macos::hide_frame(&self.0);
         }
     }
 

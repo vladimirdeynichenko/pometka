@@ -55,3 +55,6 @@ jobs:
           codesign --verify --deep --strict dist/Pometka.app
           python3 scripts/macos/check-app.py dist/Pometka.app/Contents/MacOS/pometka /tmp/e.mov
           swift scripts/macos/check-mov.swift /tmp/e.mov
+      - name: Обновление
+        timeout-minutes: 3
+        run: python3 scripts/check-update.py dist/*.dmg dist/Pometka.app

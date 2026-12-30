@@ -36,12 +36,12 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
-fn read(file: &str) -> HashMap<String, String> {
+pub fn read(file: &str) -> HashMap<String, String> {
     let text = config_dir().and_then(|d| std::fs::read_to_string(d.join(file)).ok()).unwrap_or_default();
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect()
 }
 
-fn write(file: &str, items: &[(&str, String)]) -> Result<(), String> {
+pub fn write(file: &str, items: &[(&str, String)]) -> Result<(), String> {
     let dir = config_dir().ok_or("не найдена папка настроек")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let text: String = items.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
@@ -148,6 +148,8 @@ pub struct Settings {
     pub repeat: Hotkey,
     pub text: Hotkey,
     pub record: Hotkey,
+    /// Видео всего экрана; по умолчанию не назначена, чтобы не занимать лишнее сочетание.
+    pub record_screen: Hotkey,
     /// Что слышно в видео: звук компьютера и микрофон.
     pub sound: bool,
     pub mic: bool,
@@ -155,6 +157,8 @@ pub struct Settings {
     pub video_folder: String,
     /// После выбора области сразу включать последний инструмент рисования.
     pub last_tool: bool,
+    /// Раз в день узнавать у GitHub о новой версии.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -167,10 +171,12 @@ impl Default for Settings {
             repeat: if mac { Hotkey::new(true, true, "1") } else { Hotkey::new(false, true, "PrintScreen") },
             text: if mac { Hotkey::new(true, true, "7") } else { Hotkey { ctrl: true, ..Hotkey::new(false, true, "PrintScreen") } },
             record: if mac { Hotkey::new(true, true, "8") } else { Hotkey { ctrl: true, alt: true, ..Hotkey::new(false, false, "PrintScreen") } },
+            record_screen: Hotkey::default(),
             sound: !cfg!(target_os = "macos"),
             mic: false,
             video_folder: String::new(),
             last_tool: false,
+            updates: true,
         }
     }
 }
@@ -187,10 +193,12 @@ impl Settings {
             repeat: key("repeat", d.repeat),
             text: key("text", d.text),
             record: key("record", d.record),
+            record_screen: key("record_screen", d.record_screen),
             sound: m.get("sound").map_or(d.sound, |v| v == "1"),
             mic: m.get("mic").is_some_and(|v| v == "1"),
             video_folder: m.get("video_folder").cloned().unwrap_or_default(),
             last_tool: m.get("last_tool").is_some_and(|v| v == "1"),
+            updates: m.get("updates").map_or(d.updates, |v| v == "1"),
         };
         // Клавиши новых функций не отбирают то, что назначено в прежней версии.
         if !m.contains_key("text") && (s.text == s.hotkey || s.text == s.repeat) {
@@ -212,10 +220,12 @@ impl Settings {
                 ("repeat", self.repeat.store()),
                 ("text", self.text.store()),
                 ("record", self.record.store()),
+                ("record_screen", self.record_screen.store()),
                 ("sound", (self.sound as u8).to_string()),
                 ("mic", (self.mic as u8).to_string()),
                 ("video_folder", self.video_folder.trim().to_string()),
                 ("last_tool", (self.last_tool as u8).to_string()),
+                ("updates", (self.updates as u8).to_string()),
             ],
         )
     }
@@ -241,7 +251,7 @@ impl Settings {
         if [&self.folder, &self.video_folder].iter().any(|f| !f.trim().is_empty() && !PathBuf::from(f.trim()).is_absolute()) {
             return Some("Укажите полный путь к папке".into());
         }
-        let keys = [&self.hotkey, &self.repeat, &self.text, &self.record];
+        let keys = [&self.hotkey, &self.repeat, &self.text, &self.record, &self.record_screen];
         if let Some(p) = keys.iter().find_map(|k| k.problem()) {
             return Some(p.into());
         }
@@ -331,24 +341,46 @@ pub fn save_area(((ox, oy), [x, y, w, h]): Area) -> Result<(), String> {
 
 /// Открыть окно настроек отдельным процессом.
 pub fn open_window() -> Result<(), String> {
+    open_self("--settings")
+}
+
+/// Запустить программу ещё раз с этим аргументом.
+pub fn open_self(arg: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg("--settings").env_remove("POMETKA_APP").spawn().map(|_| ()).map_err(|e| e.to_string())
+    std::process::Command::new(exe).arg(arg).env_remove("POMETKA_APP").spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Сохранить снимок своего окна в файл, когда оно отрисуется; true — готово.
+pub fn save_shot(ctx: &egui::Context, p: &std::path::Path) -> bool {
+    let img = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+    let Some(img) = img else {
+        if ctx.cumulative_pass_nr() % 10 == 9 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        return false;
+    };
+    let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+    image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw).is_some_and(|i| i.save(p).is_ok())
 }
 
 pub struct Window {
     s: Settings,
     /// Файл со снимком окна и выход — для проверки без мыши (`POMETKA_SETTINGS_SHOT`).
     shot: Option<PathBuf>,
-    frames: u32,
     error: Option<String>,
 }
 
 impl Window {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         cc.egui_ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
-        Window { s: Settings::load(), shot: std::env::var_os("POMETKA_SETTINGS_SHOT").map(PathBuf::from), frames: 0, error: None }
+        Window { s: Settings::load(), shot: std::env::var_os("POMETKA_SETTINGS_SHOT").map(PathBuf::from), error: None }
     }
 }
+
+const WAYLAND_KEYS: &str = "На Wayland клавиши назначаются в настройках системы. Скопируйте команду и добавьте свою комбинацию:\n\
+    GNOME: Параметры › Клавиатура › Комбинации клавиш › Дополнительные комбинации\n\
+    KDE: Параметры системы › Клавиатура › Комбинации клавиш › Добавить › Команда\n\
+    Повторное нажатие клавиши видео начинает запись, ещё одно — останавливает.";
 
 fn note(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).color(Color32::from_gray(160)))
@@ -399,16 +431,7 @@ fn hotkey_row(ui: &mut egui::Ui, label: &str, h: &mut Hotkey) {
 impl eframe::App for Window {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if let Some(p) = &self.shot {
-            self.frames += 1;
-            if self.frames == 10 {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
-            }
-            let img = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
-            if let Some(img) = img {
-                let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                if let Some(rgba) = image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw) {
-                    let _ = rgba.save(p);
-                }
+            if save_shot(ctx, p) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint();
@@ -458,10 +481,23 @@ impl eframe::App for Window {
             let wayland = false;
             ui.strong("Горячие клавиши");
             if wayland {
-                ui.label("На Wayland клавиши назначаются в настройках системы:\nснимок — «pometka», прошлая область — «pometka --last», текст — «pometka --text», видео — «pometka --record».");
+                note(ui, WAYLAND_KEYS);
+                egui::Grid::new("commands").num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
+                    for (label, arg) in [("Снимок", ""), ("Прошлая область", " --last"), ("Текст и QR", " --text"), ("Видео области", " --record"), ("Видео экрана", " --record-screen")] {
+                        ui.label(label);
+                        ui.monospace(format!("pometka{arg}"));
+                        // Система ищет программу не там, где терминал, поэтому копируется полный путь.
+                        let exe = std::env::current_exe().map_or("pometka".into(), |e| e.display().to_string());
+                        let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
+                        if action_button(ui, Action::Copy, false, true, &format!("Скопировать команду {exe}{arg}")) {
+                            self.error = crate::app::copy_text(&format!("{exe}{arg}")).err();
+                        }
+                        ui.end_row();
+                    }
+                });
             } else {
                 egui::Grid::new("keys").num_columns(2).spacing([14.0, 7.0]).show(ui, |ui| {
-                    for (label, h) in [("Снимок", &mut s.hotkey), ("Прошлая область", &mut s.repeat), ("Текст и QR", &mut s.text), ("Видео", &mut s.record)] {
+                    for (label, h) in [("Снимок", &mut s.hotkey), ("Прошлая область", &mut s.repeat), ("Текст и QR", &mut s.text), ("Видео области", &mut s.record), ("Видео экрана", &mut s.record_screen)] {
                         hotkey_row(ui, label, h);
                         ui.end_row();
                     }
@@ -470,6 +506,12 @@ impl eframe::App for Window {
             ui.add_space(8.0);
 
             ui.checkbox(&mut s.last_tool, "После выбора области сразу включать последний инструмент");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.updates, "Раз в день проверять, нет ли новой версии").on_hover_text("Pometka спрашивает у GitHub номер последней версии и ничего о вас не отправляет");
+                if ui.button("Проверить сейчас").clicked() {
+                    self.error = open_self("--check-update").err();
+                }
+            });
             ui.add_space(10.0);
 
             let problem = s.problem();

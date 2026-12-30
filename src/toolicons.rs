@@ -127,6 +127,10 @@ pub enum Action {
     Text,
     Hide,
     Record,
+    /// Весь экран вместо области.
+    Screen,
+    /// Выбрать другую область.
+    Area,
     Stop,
     /// Звук компьютера: включён или нет.
     Sound(bool),
@@ -235,6 +239,19 @@ pub fn paint_action(p: &egui::Painter, r: Rect, action: Action, c: Color32) {
             p.add(Shape::line(lid(1.0), st));
             p.circle_filled(r.center(), r.width() * 0.15, c);
             p.line_segment([at(r, 0.1, 0.95), at(r, 0.9, 0.05)], Stroke::new(1.8f32, c));
+        }
+        Action::Area => {
+            // пунктирная рамка
+            for (x, y) in [(0.0, 0.0), (0.4, 0.0), (0.8, 0.0), (0.0, 1.0), (0.4, 1.0), (0.8, 1.0)] {
+                p.line_segment([at(r, x, y), at(r, x + 0.2, y)], st);
+                p.line_segment([at(r, y, x), at(r, y, x + 0.2)], st);
+            }
+        }
+        Action::Screen => {
+            // монитор на подставке
+            p.rect_stroke(Rect::from_min_max(at(r, 0.0, 0.06), at(r, 1.0, 0.74)), 2.0f32, st);
+            p.line_segment([at(r, 0.5, 0.74), at(r, 0.5, 0.98)], st);
+            p.line_segment([at(r, 0.25, 0.98), at(r, 0.75, 0.98)], st);
         }
         Action::Record => {
             p.circle_stroke(r.center(), r.width() * 0.5, st);

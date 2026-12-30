@@ -341,6 +341,13 @@ pub fn quit() {
 
 /// Окно настроек сохранило новые клавиши — перезапустить фоновый процесс, если он работает.
 pub fn reload() {
+    if let Ok(exe) = std::env::current_exe() {
+        restart(&exe);
+    }
+}
+
+/// Перезапустить фоновый процесс, если он работает.
+pub fn restart(exe: &std::path::Path) {
     let Ok(pid) = std::fs::read_to_string(pid_file()) else { return };
     let proc = PathBuf::from(format!("/proc/{}", pid.trim()));
     if !proc.exists() {
@@ -354,9 +361,7 @@ pub fn reload() {
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--tray").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-    }
+    let _ = std::process::Command::new(exe).arg("--tray").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// Код символа X11 и модификаторы сочетания.
@@ -429,7 +434,7 @@ pub fn run() -> Result<(), String> {
     // (код клавиши, модификаторы, аргумент запуска)
     let mut keys: Vec<(u8, ModMask, &str)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
-    for (h, arg) in [(&set.hotkey, ""), (&set.repeat, "--last"), (&set.text, "--text"), (&set.record, "--record")] {
+    for (h, arg) in [(&set.hotkey, ""), (&set.repeat, "--last"), (&set.text, "--text"), (&set.record, "--record"), (&set.record_screen, "--record-screen")] {
         let Some((sym, mods)) = x_key(h) else { continue };
         let n = keys.len();
         keys.extend(map.keysyms.chunks(per.max(1)).enumerate().filter(|(_, syms)| syms.contains(&sym)).map(|(i, _)| (min + i as u8, mods, arg)));

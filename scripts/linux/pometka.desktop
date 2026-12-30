@@ -11,7 +11,7 @@ Terminal=false
 Categories=Graphics;Utility;
 Keywords=screenshot;annotate;capture;скриншот;снимок;
 StartupWMClass=pometka
-Actions=Last;Text;Record;Open;Settings;
+Actions=Last;Text;Record;RecordScreen;Open;Settings;Update;
 
 [Desktop Action Last]
 Name=Capture last area
@@ -27,6 +27,16 @@ Exec=pometka --text
 Name=Record an area
 Name[ru]=Записать область на видео
 Exec=pometka --record
+
+[Desktop Action RecordScreen]
+Name=Record the whole screen
+Name[ru]=Записать весь экран на видео
+Exec=pometka --record-screen
+
+[Desktop Action Update]
+Name=Check for updates
+Name[ru]=Проверить обновления
+Exec=pometka --check-update
 
 [Desktop Action Settings]
 Name=Settings
