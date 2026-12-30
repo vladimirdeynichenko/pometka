@@ -28,15 +28,21 @@ and ships as a single file with no browser engine and no background services.
   <img src="docs/screenshots/detail.webp" alt="Pometka: a selected area with annotations and toolbars" width="100%">
 </p>
 
+## New in 0.9.0
+
+### English and Russian interface
+Pometka speaks Russian on a Russian system and English on any other. To choose the language yourself, open
+**Settings → Language**: "System default", "Русский" or "English". There is no need to reinstall the app.
+
 ## New in 0.8.0
 
 ### Updates from inside the app
-When a new version is out, Pometka shows what changed and installs it when you click **Обновить** (Update).
+When a new version is out, Pometka shows what changed and installs it when you click **Update**.
 It checks once a day after a screenshot: it asks GitHub for the latest version number and sends nothing about you.
 You can turn this off in the settings, or check right away from the icon menu (Windows and Mac), the settings or with `pometka --update`.
 
 ### Video with your previous choices
-The video hotkey opens the panel with the previous area and sound already set, so you only press **Начать** (Start).
+The video hotkey opens the panel with the previous area and sound already set, so you only press **Start**.
 Two new buttons: the **dashed frame** picks another area, the **monitor** switches to the whole screen and back.
 Recording the whole screen is also a separate command that can have its own hotkey.
 
@@ -59,7 +65,7 @@ Recognition can miss something, so look the picture over before you send it.
 </p>
 
 ### Record an area
-Press **Ctrl+Alt+Print Screen** (**⌘⇧8** on a Mac), select an area, and a small panel appears. Choose the sound and press **Начать** (Start):
+Press **Ctrl+Alt+Print Screen** (**⌘⇧8** on a Mac), select an area, and a small panel appears. Choose the sound and press **Start**:
 Pometka records up to 60 seconds, cursor included. The panel then shows the time, stop and cancel. The same hotkey also starts and stops it.
 A red frame marks the recorded area (on Wayland it is marked on a small picture of the screen).
 
@@ -108,12 +114,14 @@ Open the settings window from the Pometka icon menu (Windows and macOS), the edi
 There you can set:
 - **folder and file name** for Ctrl+S. The name can include the date and time, with a live preview;
 - **hotkeys** for a capture and for the last area. On Wayland they are assigned in the system settings;
-- **last tool**: whether it turns on right after an area is selected.
+- **last tool**: whether it turns on right after an area is selected;
+- **update check** once a day;
+- **language**: system default, Russian or English.
 
 Pometka remembers the color, highlighter color, size and fill by itself, and the last tool in the editor.
 
 <p align="center">
-  <img src="docs/screenshots/settings.webp" alt="Settings window: folder, file name and hotkeys (interface in Russian)" width="70%">
+  <img src="docs/screenshots/settings-en.webp" alt="Settings window: folders, file name, hotkeys and language" width="70%">
 </p>
 
 ## Features
@@ -212,7 +220,7 @@ The app is not notarized by Apple yet, so open it the first time with right-clic
 | Hide personal data | H | | Copy text and QR | O |
 | Whole screen instead of the area | W | | Record video | V |
 
-The interface is in Russian for now.
+The interface is in English and Russian.
 
 ## Command line
 

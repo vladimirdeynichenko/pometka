@@ -65,12 +65,12 @@ fn codecs() -> Result<Codecs, String> {
 
 fn choose(list: &str) -> Result<Codecs, String> {
     let have = |name: &str| list.lines().any(|l| l.split(':').nth(1).is_some_and(|n| n.trim() == name));
-    for (name, what) in [("pipewiresrc", "модуля PipeWire"), ("videoconvert", "основных модулей GStreamer"), ("mp4mux", "модуля MP4"), ("pngenc", "модуля PNG")] {
+    for (name, what) in [("pipewiresrc", t!("модуля PipeWire", "the PipeWire module")), ("videoconvert", t!("основных модулей GStreamer", "the basic GStreamer modules")), ("mp4mux", t!("модуля MP4", "the MP4 module")), ("pngenc", t!("модуля PNG", "the PNG module"))] {
         if !have(name) {
             return Err(advice(what));
         }
     }
-    let Some(video) = VIDEO.iter().find(|(n, _)| have(n)) else { return Err(advice("кодировщика H.264")) };
+    let Some(video) = VIDEO.iter().find(|(n, _)| have(n)) else { return Err(advice(t!("кодировщика H.264", "an H.264 encoder"))) };
     let sound = have("pulsesrc") && have("audiomixer");
     Ok(Codecs { video: video.1, audio: AUDIO.iter().find(|(n, _)| sound && have(n)).map(|a| a.1), eos: false })
 }
@@ -81,7 +81,7 @@ pub fn check() -> Result<(), String> {
 
 fn advice(what: &str) -> String {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    format!("Для записи видео на Wayland не хватает {what}. {}", packages(&os))
+    tf!("Для записи видео на Wayland не хватает {what}. {}", "Recording video on Wayland needs {what}. {}", packages(&os))
 }
 
 fn packages(os: &str) -> String {
@@ -94,9 +94,9 @@ fn packages(os: &str) -> String {
     } else if is(&["arch"]) {
         "sudo pacman -S gstreamer gst-plugin-pipewire gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav"
     } else {
-        return "Установите GStreamer с модулями PipeWire, good, bad и ugly.".into();
+        return t!("Установите GStreamer с модулями PipeWire, good, bad и ugly.", "Install GStreamer with the PipeWire, good, bad and ugly plugins.").into();
     };
-    format!("Установите:\n{cmd}")
+    tf!("Установите:\n{cmd}", "Install:\n{cmd}")
 }
 
 // ---------- Портал ----------
@@ -230,11 +230,11 @@ impl Cast {
         match pollster::block_on(Self::ask(want)) {
             Ok(c) => Ok(Some(c)),
             Err(ashpd::Error::Response(ResponseError::Cancelled)) => Ok(None),
-            Err(ashpd::Error::Response(ResponseError::Other)) => Err("Система не дала записать экран и не объяснила причину".into()),
-            Err(ashpd::Error::PortalNotFound(_)) => Err("Портал вашего рабочего стола не умеет показывать экран программам. Нужен xdg-desktop-portal с поддержкой ScreenCast: xdg-desktop-portal-gnome, -kde или -wlr".into()),
+            Err(ashpd::Error::Response(ResponseError::Other)) => Err(t!("Система не дала записать экран и не объяснила причину", "The system did not allow screen recording and gave no reason").into()),
+            Err(ashpd::Error::PortalNotFound(_)) => Err(t!("Портал вашего рабочего стола не умеет показывать экран программам. Нужен xdg-desktop-portal с поддержкой ScreenCast: xdg-desktop-portal-gnome, -kde или -wlr", "Your desktop portal cannot show the screen to programs. You need xdg-desktop-portal with ScreenCast support: xdg-desktop-portal-gnome, -kde or -wlr").into()),
             Err(e) => {
                 let e = e.to_string();
-                Err(if e.contains("ServiceUnknown") { "Не установлен xdg-desktop-portal, без него экран на Wayland не записать".into() } else { format!("Система не дала записать экран: {e}") })
+                Err(if e.contains("ServiceUnknown") { t!("Не установлен xdg-desktop-portal, без него экран на Wayland не записать", "xdg-desktop-portal is not installed; the screen cannot be recorded on Wayland without it").into() } else { tf!("Система не дала записать экран: {e}", "The system did not allow screen recording: {e}") })
             }
         }
     }
@@ -259,7 +259,7 @@ impl Cast {
         if let Some(f) = token_file() {
             let text = token_update(&saved, token, screen, got.restore_token());
             if let Err(e) = f.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&f, text)) {
-                eprintln!("pometka: выбор экрана не запомнен: {e}");
+                eprintln!("{}", tf!("pometka: выбор экрана не запомнен: {e}", "pometka: the screen choice was not remembered: {e}"));
             }
         }
         let closed = Arc::new(AtomicBool::new(false));
@@ -277,7 +277,7 @@ impl Cast {
 
     /// Источник картинки для gst-launch; каждому процессу — своё соединение с PipeWire.
     fn source(&self, cmd: &mut Command) -> Result<(OwnedFd, String), String> {
-        let fd = pollster::block_on(self.portal.open_pipe_wire_remote(&self.session)).map_err(|e| format!("Нет доступа к потоку экрана: {e}"))?;
+        let fd = pollster::block_on(self.portal.open_pipe_wire_remote(&self.session)).map_err(|e| tf!("Нет доступа к потоку экрана: {e}", "No access to the screen stream: {e}"))?;
         let n = fd.as_raw_fd();
         // SAFETY: между fork и exec вызывается только fcntl.
         unsafe {
@@ -306,7 +306,7 @@ impl Cast {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
             return Ok(path);
         }
-        Err(format!("Экран не отдаёт картинку. gst-launch-1.0: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+        Err(tf!("Экран не отдаёт картинку. gst-launch-1.0: {}\n{}", "The screen gives no picture. gst-launch-1.0: {}\n{}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
     }
 
     fn record(&self, crop: Crop, path: &Path, on: [bool; 2], codecs: &Codecs) -> Result<Outer, String> {
@@ -322,7 +322,7 @@ impl Cast {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("gst-launch-1.0 не запускается: {e}"))?;
+            .map_err(|e| tf!("gst-launch-1.0 не запускается: {e}", "gst-launch-1.0 does not start: {e}"))?;
         Ok(Outer { child, began: Instant::now() })
     }
 }
@@ -414,7 +414,7 @@ impl Note {
         match res {
             Ok((id, conn)) => Some(Note { id, conn, pressed }),
             Err(e) => {
-                eprintln!("pometka: уведомление не показано: {e}");
+                eprintln!("{}", tf!("pometka: уведомление не показано: {e}", "pometka: notification not shown: {e}"));
                 None
             }
         }
@@ -434,7 +434,7 @@ impl Note {
 /// Окно отдельным процессом; None — его закрыли без ответа.
 fn window(args: &[&std::ffi::OsStr]) -> Option<Vec<i32>> {
     let exe = std::env::current_exe().unwrap_or_else(|e| crate::fail(&e.to_string()));
-    let out = Command::new(exe).args(args).stderr(Stdio::inherit()).output().unwrap_or_else(|e| crate::fail(&format!("окно записи не открывается: {e}")));
+    let out = Command::new(exe).args(args).stderr(Stdio::inherit()).output().unwrap_or_else(|e| crate::fail(&tf!("окно записи не открывается: {e}", "the recording window does not open: {e}")));
     if !out.status.success() {
         std::process::exit(1); // причину окно уже показало
     }
@@ -454,7 +454,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     // и убирается вместе с системным окном.
     let saved = token_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
     let hint = token_for(&saved, from.map(|f| f.0)).is_none().then(|| {
-        Note::show("Какой экран записывать?", "Выберите его в системном окне и отметьте «Запомнить» или похожий пункт: тогда система больше не спросит.", &[], false)
+        Note::show(t!("Какой экран записывать?", "Which screen to record?"), t!("Выберите его в системном окне и отметьте «Запомнить» или похожий пункт: тогда система больше не спросит.", "Choose it in the system window and tick “Remember” or a similar option: then the system will not ask again."), &[], false)
     });
     let first = open();
     hint.flatten().map(Note::close);
@@ -465,7 +465,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     if from.is_some_and(|f| cast.screen[2] > 0 && !same(&cast, f.0)) {
         // Выбран другой экран: объяснить и спросить ещё раз.
         let _ = pollster::block_on(cast.session.close());
-        let note = Note::show("Выбран другой экран", "Область выделена на другом экране. Выберите в системном окне тот, где она находится.", &[], false);
+        let note = Note::show(t!("Выбран другой экран", "Another screen was chosen"), t!("Область выделена на другом экране. Выберите в системном окне тот, где она находится.", "The area was selected on another screen. In the system window choose the screen where it is."), &[], false);
         let second = open();
         note.map(Note::close);
         match second {
@@ -475,7 +475,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     }
     let png = cast.frame().unwrap_or_else(|e| crate::fail(&e));
     let size = image::image_dimensions(&png).map(|(w, h)| [w as i32, h as i32]);
-    let size = size.unwrap_or_else(|e| crate::fail(&format!("не читается кадр экрана: {e}")));
+    let size = size.unwrap_or_else(|e| crate::fail(&tf!("не читается кадр экрана: {e}", "cannot read the screen frame: {e}")));
     let full = [0, 0, size[0], size[1]];
     // Области запоминаются в координатах рабочего стола, как на X11.
     let [ox, oy, ..] = cast.screen;
@@ -511,7 +511,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     let mut on = [on.first() == Some(&1), on.get(1) == Some(&1)];
     let mut warn = "";
     if codecs.audio.is_none() && on != [false; 2] {
-        (on, warn) = ([false; 2], "Видео без звука: в GStreamer нет модуля PulseAudio или кодировщика звука.");
+        (on, warn) = ([false; 2], t!("Видео без звука: в GStreamer нет модуля PulseAudio или кодировщика звука.", "Video without sound: GStreamer has no PulseAudio module or audio encoder."));
     }
     // Окно должно исчезнуть с экрана до первого кадра.
     std::thread::sleep(Duration::from_millis(400));
@@ -523,7 +523,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
     // Тихое уведомление GNOME кладёт сразу в список, поверх экрана оно не появляется.
     // Другие окружения показали бы его в кадре.
     let quiet = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("GNOME"));
-    let note = quiet.then(|| Note::show("Идёт запись видео", &format!("До {LIMIT} секунд"), &[("Остановить", STOP), ("Отменить", DROP)], true)).flatten();
+    let note = quiet.then(|| Note::show(t!("Идёт запись видео", "Recording video"), &tf!("До {LIMIT} секунд", "Up to {LIMIT} seconds"), &[(t!("Остановить", "Stop"), STOP), (t!("Отменить", "Cancel"), DROP)], true)).flatten();
     let start = |on| {
         cast.record(crop, &path, on, &codecs).unwrap_or_else(|e| {
             let _ = std::fs::remove_file(mark("on"));
@@ -557,7 +557,7 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
             // Нет звукового сервера — запись обрывается сразу; тогда пишется без звука.
             Some(Err(e)) if on != [false; 2] && stopped.is_none() && rec.began.elapsed() < Duration::from_secs(5) => {
                 eprintln!("pometka: {e}");
-                (on, warn) = ([false; 2], "Видео без звука: звук недоступен.");
+                (on, warn) = ([false; 2], t!("Видео без звука: звук недоступен.", "Video without sound: sound is unavailable."));
                 rec = start(on);
             }
             Some(r) => break r,
@@ -577,10 +577,10 @@ pub fn run(from: Option<(Area, [i32; 2])>, whole: bool, fresh: bool) {
         let _ = std::fs::remove_file(&path);
         crate::fail(&e);
     }
-    eprintln!("pometka: видео {}", path.display());
+    eprintln!("{}", tf!("pometka: видео {}", "pometka: video {}", path.display()));
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let text = if warn.is_empty() { name } else { format!("{name}\n{warn}") };
-    let note = Note::show("Видео сохранено", &text, &[("Показать в папке", SHOW)], false);
+    let note = Note::show(t!("Видео сохранено", "Video saved"), &text, &[(t!("Показать в папке", "Show in folder"), SHOW)], false);
     let began = Instant::now();
     while note.is_some() && began.elapsed() < Duration::from_secs(60) {
         match Note::pressed(&note) {

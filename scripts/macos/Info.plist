@@ -7,7 +7,8 @@
     <key>CFBundleDisplayName</key>
     <string>Pometka</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Pometka записывает голос вместе с видео, если вы включили микрофон.</string>
+    <!-- По-русски — в ru.lproj, его создаёт bundle.sh. -->
+    <string>Pometka records your voice with the video if you turn the microphone on.</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.vladimirdeynichenko.pometka</string>
     <key>CFBundleExecutable</key>
@@ -21,7 +22,12 @@
     <key>CFBundleVersion</key>
     <string>@VERSION@</string>
     <key>CFBundleDevelopmentRegion</key>
-    <string>ru</string>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>ru</string>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>LSApplicationCategoryType</key>

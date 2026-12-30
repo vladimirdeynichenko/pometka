@@ -21,6 +21,10 @@ lipo -create -output "$APP/Contents/MacOS/pometka" \
 cp LICENSE THIRD-PARTY-LICENSES.txt "$APP/Contents/Resources/"
 
 sed -e "s/@VERSION@/$VERSION/g" scripts/macos/Info.plist > "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/ru.lproj"
+echo '"NSMicrophoneUsageDescription" = "Pometka records your voice with the video if you turn the microphone on.";' > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
+echo '"NSMicrophoneUsageDescription" = "Pometka записывает голос вместе с видео, если вы включили микрофон.";' > "$APP/Contents/Resources/ru.lproj/InfoPlist.strings"
+plutil -lint "$APP/Contents/Resources/"*.lproj/InfoPlist.strings
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Подпись «ad hoc»: без неё Apple Silicon не запустит программу вовсе.

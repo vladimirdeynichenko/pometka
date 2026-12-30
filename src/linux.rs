@@ -38,7 +38,7 @@ pub fn capture_desktop() -> Result<Desktop, String> {
 }
 
 fn capture_x11() -> Result<Desktop, String> {
-    let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("нет соединения с X-сервером: {e}"))?;
+    let (conn, screen_num) = x11rb::connect(None).map_err(|e| tf!("нет соединения с X-сервером: {e}", "no connection to the X server: {e}"))?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let (w, h) = (screen.width_in_pixels as u32, screen.height_in_pixels as u32);
@@ -69,10 +69,10 @@ fn capture_x11() -> Result<Desktop, String> {
             .get_image(ImageFormat::Z_PIXMAP, root, 0, y as i16, w as u16, sh as u16, !0)
             .map_err(|e| e.to_string())?
             .reply()
-            .map_err(|e| format!("не удалось прочитать экран X11 (XGetImage: {e}); в сеансе Wayland нужен xdg-desktop-portal"))?;
+            .map_err(|e| tf!("не удалось прочитать экран X11 (XGetImage: {e}); в сеансе Wayland нужен xdg-desktop-portal", "could not read the X11 screen (XGetImage: {e}); a Wayland session needs xdg-desktop-portal"))?;
         let bpp = reply.data.len() / (w * sh) as usize;
         if bpp != 4 {
-            return Err(format!("неподдерживаемый формат экрана: {} байт на пиксель", bpp));
+            return Err(tf!("неподдерживаемый формат экрана: {} байт на пиксель", "unsupported screen format: {} bytes per pixel", bpp));
         }
         for (i, px) in reply.data.chunks_exact(4).enumerate() {
             let (x, yy) = (i as u32 % w, y + i as u32 / w);
@@ -98,9 +98,9 @@ fn capture_portal() -> Result<Desktop, String> {
         Ok(image) => image,
         // Выбор области закрыли — снимок не нужен.
         Err(Refusal::Cancelled) if dialog => std::process::exit(0),
-        Err(e) if dialog => return Err(format!("снимок через xdg-desktop-portal не удался: {}", e.text())),
+        Err(e) if dialog => return Err(tf!("снимок через xdg-desktop-portal не удался: {}", "the screenshot through xdg-desktop-portal failed: {}", e.text())),
         Err(e) => {
-            eprintln!("pometka: снимок без диалога не удался: {}", e.text());
+            eprintln!("{}", tf!("pometka: снимок без диалога не удался: {}", "pometka: the screenshot without a dialog failed: {}", e.text()));
             refusal_window(e.text())
         }
     };
@@ -117,7 +117,7 @@ enum Refusal {
 impl Refusal {
     fn text(&self) -> &str {
         match self {
-            Refusal::Cancelled => "доступ к снимку экрана отклонён",
+            Refusal::Cancelled => t!("доступ к снимку экрана отклонён", "access to the screenshot was denied"),
             Refusal::Failed(e) => e,
         }
     }
@@ -131,15 +131,15 @@ fn portal_shot(interactive: bool) -> Result<RgbaImage, Refusal> {
     })
     .map_err(|e| match e {
         ashpd::Error::Response(ResponseError::Cancelled) => Refusal::Cancelled,
-        ashpd::Error::Response(ResponseError::Other) => Refusal::Failed("система отказала без объяснения".into()),
-        ashpd::Error::PortalNotFound(_) => Refusal::Failed("не найден xdg-desktop-portal для вашего рабочего стола".into()),
+        ashpd::Error::Response(ResponseError::Other) => Refusal::Failed(t!("система отказала без объяснения", "the system refused without an explanation").into()),
+        ashpd::Error::PortalNotFound(_) => Refusal::Failed(t!("не найден xdg-desktop-portal для вашего рабочего стола", "no xdg-desktop-portal found for your desktop").into()),
         e => {
             let e = e.to_string();
-            Refusal::Failed(if e.contains("ServiceUnknown") { "не установлен xdg-desktop-portal".into() } else { e })
+            Refusal::Failed(if e.contains("ServiceUnknown") { t!("не установлен xdg-desktop-portal", "xdg-desktop-portal is not installed").into() } else { e })
         }
     })?;
-    let path = uri.to_file_path().map_err(|_| Refusal::Failed(format!("портал вернул не файл: {uri}")))?;
-    let image = image::open(&path).map_err(|e| Refusal::Failed(format!("не открывается снимок {}: {e}", path.display())))?.to_rgba8();
+    let path = uri.to_file_path().map_err(|_| Refusal::Failed(tf!("портал вернул не файл: {uri}", "the portal returned something that is not a file: {uri}")))?;
+    let image = image::open(&path).map_err(|e| Refusal::Failed(tf!("не открывается снимок {}: {e}", "cannot open the screenshot {}: {e}", path.display())))?.to_rgba8();
     // Портал кладёт файл в «Изображения»; снимок уже в памяти — убрать за собой.
     let _ = std::fs::remove_file(&path);
     Ok(image)
@@ -173,15 +173,15 @@ fn refusal_window(why: &str) -> ! {
         frames += 1;
         let mut pick = ctx.input(|i| i.key_pressed(Key::Escape)).then_some(Next::Close);
         egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0)).show(ctx, |ui| {
-            ui.label(RichText::new("Система не разрешила снимок экрана").size(18.0).strong());
+            ui.label(RichText::new(t!("Система не разрешила снимок экрана", "The system did not allow the screenshot")).size(18.0).strong());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(format!("Причина: {why}")).color(egui::Color32::from_rgb(0xff, 0xb0, 0x40))).truncate()).on_hover_text(&why);
+            ui.add(egui::Label::new(RichText::new(tf!("Причина: {why}", "Reason: {why}")).color(egui::Color32::from_rgb(0xff, 0xb0, 0x40))).truncate()).on_hover_text(&why);
             ui.add_space(6.0);
-            ui.label(RichText::new("Можно спросить разрешение ещё раз: система покажет запрос, в нём нужно разрешить снимки. Или выбрать область средствами системы — снимок откроется в Pometka.").size(14.0));
+            ui.label(RichText::new(t!("Можно спросить разрешение ещё раз: система покажет запрос, в нём нужно разрешить снимки. Или выбрать область средствами системы — снимок откроется в Pometka.", "You can ask for permission again: the system will show a request where you need to allow screenshots. Or select the area with the system tool — the screenshot will open in Pometka.")).size(14.0));
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-                    for (text, n) in [("Спросить разрешение", Next::Ask), ("Выбрать область системой", Next::Dialog), ("Закрыть", Next::Close)] {
+                    for (text, n) in [(t!("Спросить разрешение", "Ask for permission"), Next::Ask), (t!("Выбрать область системой", "Select with system tool"), Next::Dialog), (t!("Закрыть", "Close"), Next::Close)] {
                         if ui.button(text).clicked() {
                             pick = Some(n);
                         }
@@ -205,7 +205,7 @@ fn refusal_window(why: &str) -> ! {
         }
     });
     if let Err(e) = res {
-        crate::fail(&format!("не удалось открыть окно: {e}"));
+        crate::fail(&tf!("не удалось открыть окно: {e}", "could not open the window: {e}"));
     }
     let next = next.get();
     if next == Next::Close {
@@ -213,7 +213,7 @@ fn refusal_window(why: &str) -> ! {
     }
     if next == Next::Ask {
         if let Err(e) = forget_answer() {
-            eprintln!("pometka: прежний ответ системы не сброшен: {e}");
+            eprintln!("{}", tf!("pometka: прежний ответ системы не сброшен: {e}", "pometka: the previous system answer was not reset: {e}"));
         }
     }
     // Окно должно исчезнуть с экрана до снимка.
@@ -224,7 +224,7 @@ fn refusal_window(why: &str) -> ! {
     if next == Next::Dialog {
         cmd.env("POMETKA_PORTAL_DIALOG", "1");
     }
-    crate::fail(&format!("не удалось продолжить: {}", cmd.exec()))
+    crate::fail(&tf!("не удалось продолжить: {}", "could not continue: {}", cmd.exec()))
 }
 
 /// Удалить сохранённый ответ портала о снимках — только свой: записанный на Pometka
@@ -256,7 +256,7 @@ fn notify(title: &str, text: &str) {
         conn.call_method(Some(NAME), "/org/freedesktop/Notifications", Some(NAME), "Notify", &args).await
     });
     if let Err(e) = res {
-        eprintln!("pometka: уведомление не показано: {e}");
+        eprintln!("{}", tf!("pometka: уведомление не показано: {e}", "pometka: notification not shown: {e}"));
     }
 }
 
@@ -281,9 +281,9 @@ fn spawn_holder(w: u32, h: u32, data: &[u8]) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
-        .map_err(|e| format!("не запускается процесс буфера обмена: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("нет stdin у процесса буфера обмена")?;
-    stdin.write_all(&w.to_le_bytes()).and_then(|_| stdin.write_all(&h.to_le_bytes())).and_then(|_| stdin.write_all(data)).map_err(|e| format!("не передаются данные в буфер обмена: {e}"))?;
+        .map_err(|e| tf!("не запускается процесс буфера обмена: {e}", "the clipboard process does not start: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or(t!("нет stdin у процесса буфера обмена", "the clipboard process has no stdin"))?;
+    stdin.write_all(&w.to_le_bytes()).and_then(|_| stdin.write_all(&h.to_le_bytes())).and_then(|_| stdin.write_all(data)).map_err(|e| tf!("не передаются данные в буфер обмена: {e}", "cannot pass data to the clipboard: {e}"))?;
     Ok(())
 }
 
@@ -311,7 +311,7 @@ pub fn hold_clipboard() -> i32 {
     match res {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("pometka: буфер обмена: {e}");
+            eprintln!("{}", tf!("pometka: буфер обмена: {e}", "pometka: clipboard: {e}"));
             1
         }
     }
@@ -403,10 +403,10 @@ fn hold_keys(conn: &x11rb::rust_connection::RustConnection, root: u32, mut want:
             let mut names: Vec<&str> = want.iter().map(|w| w.2.as_str()).collect();
             names.dedup();
             let names = names.join(", ");
-            eprintln!("pometka: клавиши заняты другой программой: {names}");
+            eprintln!("{}", tf!("pometka: клавиши заняты другой программой: {names}", "pometka: keys taken by another program: {names}"));
             notify(
-                &format!("Клавиша занята: {names}"),
-                "Её держит система или другая программа, поэтому вместо Pometka откроется она. Освободите клавишу в настройках клавиатуры системы — Pometka подхватит её сама. Или выберите другую в настройках Pometka.",
+                &tf!("Клавиша занята: {names}", "Hotkey taken: {names}"),
+                t!("Её держит система или другая программа, поэтому вместо Pometka откроется она. Освободите клавишу в настройках клавиатуры системы — Pometka подхватит её сама. Или выберите другую в настройках Pometka.", "The system or another program holds it, so that one opens instead of Pometka. Free the key in the system keyboard settings and Pometka will pick it up by itself. Or choose another one in Pometka settings."),
             );
         }
         std::thread::sleep(std::time::Duration::from_secs(if attempt < 3 { 2 } else { 10 }));
@@ -416,8 +416,9 @@ fn hold_keys(conn: &x11rb::rust_connection::RustConnection, root: u32, mut want:
 /// `pometka --tray`: фоновый процесс, перехватывающий Print Screen (только X11).
 pub fn run() -> Result<(), String> {
     if is_wayland() {
-        return Err("на Wayland глобальные клавиши задаются в настройках окружения: назначьте на Print Screen команду «pometka» \
-                    (GNOME: Параметры → Клавиатура → Комбинации клавиш, KDE: Параметры → Комбинации клавиш)"
+        return Err(t!("на Wayland глобальные клавиши задаются в настройках окружения: назначьте на Print Screen команду «pometka» \
+                    (GNOME: Параметры → Клавиатура → Комбинации клавиш, KDE: Параметры → Комбинации клавиш)", "on Wayland global hotkeys are set in the desktop settings: assign the command “pometka” to Print Screen \
+                    (GNOME: Settings → Keyboard → View and Customize Shortcuts, KDE: System Settings → Keyboard → Shortcuts)")
             .into());
     }
     if let Ok(pid) = std::fs::read_to_string(pid_file()) {
@@ -425,7 +426,7 @@ pub fn run() -> Result<(), String> {
             return Ok(()); // уже запущен
         }
     }
-    let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("нет соединения с X-сервером: {e}"))?;
+    let (conn, screen_num) = x11rb::connect(None).map_err(|e| tf!("нет соединения с X-сервером: {e}", "no connection to the X server: {e}"))?;
     let root = conn.setup().roots[screen_num].root;
     let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
     let map = conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
@@ -439,12 +440,12 @@ pub fn run() -> Result<(), String> {
         let n = keys.len();
         keys.extend(map.keysyms.chunks(per.max(1)).enumerate().filter(|(_, syms)| syms.contains(&sym)).map(|(i, _)| (min + i as u8, mods, arg)));
         if keys.len() == n {
-            eprintln!("pometka: на клавиатуре нет клавиши {}", h.label());
+            eprintln!("{}", tf!("pometka: на клавиатуре нет клавиши {}", "pometka: the keyboard has no key {}", h.label()));
         }
         names.resize(keys.len(), h.label());
     }
     if keys.is_empty() {
-        return Err("горячие клавиши не назначены или их нет на клавиатуре".into());
+        return Err(t!("горячие клавиши не назначены или их нет на клавиатуре", "the hotkeys are not set or the keyboard does not have these keys").into());
     }
     conn.change_window_attributes(root, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS))
         .map_err(|e| e.to_string())?;

@@ -2,7 +2,7 @@
 ; Сборка: installer\build.ps1  (или ISCC /DAppVersion=0.1.0 installer\pometka.iss)
 
 #ifndef AppVersion
-  #define AppVersion "0.8.0"
+  #define AppVersion "0.9.0"
 #endif
 #define AppName "Pometka"
 #define AppExe "pometka.exe"
@@ -20,7 +20,7 @@ AppPublisherURL=https://github.com/vladimirdeynichenko/pometka
 AppSupportURL=https://github.com/vladimirdeynichenko/pometka/issues
 AppUpdatesURL=https://github.com/vladimirdeynichenko/pometka/releases
 AppCopyright=© 2026 Vladimir Deynichenko
-AppComments=Снимки экрана с выделением области и пометками.
+AppComments={cm:AppAbout}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -42,10 +42,13 @@ WizardStyle=modern
 CloseApplications=yes
 
 [Languages]
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+; Первый язык — для систем не на русском и не на английском.
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
+ru.AppAbout=Снимки экрана с выделением области и пометками.
+en.AppAbout=Screenshots with area selection and annotations.
 ru.TrayTask=Снимок по клавише Print Screen (фоновый значок в трее, запуск вместе с Windows)
 en.TrayTask=Take screenshots with the Print Screen key (tray icon, starts with Windows)
 ru.HotkeyTask=Горячая клавиша Ctrl+Alt+S для снимка экрана

@@ -465,8 +465,8 @@ mod engine {
     use windows::Storage::Streams::DataWriter;
 
     pub fn recognize(img: &RgbaImage) -> Result<Vec<Word>, String> {
-        run(img).map_err(|e| format!("Windows не распознала текст: {}", e.message()))?.ok_or_else(|| {
-            "В Windows нет распознавания текста. Добавьте русский язык: Параметры → Время и язык → Язык и регион".into()
+        run(img).map_err(|e| tf!("Windows не распознала текст: {}", "Windows could not recognize the text: {}", e.message()))?.ok_or_else(|| {
+            t!("В Windows нет распознавания текста. Добавьте русский язык: Параметры › Время и язык › Язык и регион", "Windows has no text recognition. Add your language: Settings › Time & language › Language & region").into()
         })
     }
 
@@ -513,18 +513,20 @@ mod engine {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    const HELP: &str = "Для захвата текста установите Tesseract, например: sudo apt install tesseract-ocr tesseract-ocr-rus";
+    fn help() -> String {
+        t!("Для захвата текста установите Tesseract, например: sudo apt install tesseract-ocr tesseract-ocr-rus", "To capture text, install Tesseract, for example: sudo apt install tesseract-ocr").into()
+    }
 
     pub fn recognize(img: &RgbaImage) -> Result<Vec<Word>, String> {
-        let list = Command::new("tesseract").arg("--list-langs").output().map_err(|_| HELP.to_string())?;
+        let list = Command::new("tesseract").arg("--list-langs").output().map_err(|_| help())?;
         let list = [list.stdout, list.stderr].concat();
         let list = String::from_utf8_lossy(&list).into_owned();
         let langs: Vec<&str> = ["rus", "eng"].into_iter().filter(|l| list.lines().any(|x| x.trim() == *l)).collect();
         if langs.is_empty() {
-            return Err(HELP.into());
+            return Err(help());
         }
         if langs[0] != "rus" {
-            eprintln!("pometka: для русского текста установите tesseract-ocr-rus");
+            eprintln!("{}", tf!("pometka: для русского текста установите tesseract-ocr-rus", "pometka: for Russian text install tesseract-ocr-rus"));
         }
         let mut png = Vec::new();
         image::DynamicImage::ImageRgba8(img.clone()).to_rgb8().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
@@ -536,14 +538,14 @@ mod engine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| HELP.to_string())?;
-        let mut stdin = child.stdin.take().ok_or("нет stdin у tesseract")?;
+            .map_err(|_| help())?;
+        let mut stdin = child.stdin.take().ok_or(t!("нет stdin у tesseract", "tesseract has no stdin"))?;
         // Картинку tesseract читает целиком и только потом пишет ответ.
         stdin.write_all(&png).map_err(|e| format!("tesseract: {e}"))?;
         drop(stdin);
         let out = child.wait_with_output().map_err(|e| format!("tesseract: {e}"))?;
         if !out.status.success() {
-            return Err("Tesseract не смог распознать картинку".into());
+            return Err(t!("Tesseract не смог распознать картинку", "Tesseract could not recognize the image").into());
         }
         Ok(parse_tsv(&String::from_utf8_lossy(&out.stdout)))
     }
@@ -628,7 +630,7 @@ mod engine {
 
     unsafe fn error_text(e: Id) -> String {
         if e.is_null() {
-            return "неизвестная ошибка".into();
+            return t!("неизвестная ошибка", "unknown error").into();
         }
         rust_string(msg_send![e, localizedDescription])
     }
@@ -677,7 +679,7 @@ mod engine {
         let mut err: Id = std::ptr::null_mut();
         let ok: Bool = msg_send![handler, performRequests: requests, error: &mut err];
         if !ok.as_bool() {
-            return Err(format!("macOS не распознала текст: {}", error_text(err)));
+            return Err(tf!("macOS не распознала текст: {}", "macOS could not recognize the text: {}", error_text(err)));
         }
         let results: Id = msg_send![request, results];
         let n: usize = if results.is_null() { 0 } else { msg_send![results, count] };
@@ -717,7 +719,7 @@ mod engine {
 mod engine {
     use super::*;
     pub fn recognize(_: &RgbaImage) -> Result<Vec<Word>, String> {
-        Err("распознавание текста на этой системе не поддерживается".into())
+        Err(t!("распознавание текста на этой системе не поддерживается", "text recognition is not supported on this system").into())
     }
 }
 

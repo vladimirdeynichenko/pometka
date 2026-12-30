@@ -58,14 +58,14 @@ fn newer(v: &str, than: &str) -> bool {
 
 /// Ответ GitHub. `files` — начало адреса, с которого разрешено скачивать.
 fn parse(json: &str, files: &str) -> Result<Release, String> {
-    let j: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("непонятный ответ GitHub: {e}"))?;
+    let j: serde_json::Value = serde_json::from_str(json).map_err(|e| tf!("непонятный ответ GitHub: {e}", "unexpected answer from GitHub: {e}"))?;
     let version = j["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()).filter(|v| numbers(v).is_some());
     let file = j["assets"].as_array().into_iter().flatten().find_map(|a| {
         let url = a["browser_download_url"].as_str().filter(|u| u.starts_with(files) && u.ends_with(ASSET))?;
         let sum = a["digest"].as_str()?.strip_prefix("sha256:").filter(|s| s.len() == 64)?;
         Some((url.to_string(), a["size"].as_u64()?, sum.to_lowercase()))
     });
-    Ok(Release { version: version.ok_or("в ответе GitHub нет номера версии")?, notes: j["body"].as_str().unwrap_or_default().into(), file })
+    Ok(Release { version: version.ok_or(t!("в ответе GitHub нет номера версии", "the answer from GitHub has no version number"))?, notes: j["body"].as_str().unwrap_or_default().into(), file })
 }
 
 /// Для проверок: `POMETKA_UPDATE_API` — адрес ответа вместо GitHub, файлы берутся рядом с ним.
@@ -133,7 +133,7 @@ fn fetch(url: &str, to: &Path, seconds: u32, job: &Job) -> Result<(), String> {
         w.args(["-nv", "-U", "pometka", "-T", "30", "-t", "2", "-O"]).arg(to).arg("--").arg(url);
         started = w.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
     }
-    let mut child = started.map_err(|e| if cfg!(target_os = "linux") { "для обновления нужен curl или wget".to_string() } else { format!("не запускается curl: {e}") })?;
+    let mut child = started.map_err(|e| if cfg!(target_os = "linux") { t!("для обновления нужен curl или wget", "updating needs curl or wget").to_string() } else { tf!("не запускается curl: {e}", "curl does not start: {e}") })?;
     let mut err = child.stderr.take();
     *job.child.lock().unwrap() = Some(child);
     let status = loop {
@@ -142,7 +142,7 @@ fn fetch(url: &str, to: &Path, seconds: u32, job: &Job) -> Result<(), String> {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            return Err("отменено".into());
+            return Err(t!("отменено", "cancelled").into());
         }
         if let Some(s) = job.child.lock().unwrap().as_mut().and_then(|c| c.try_wait().transpose()) {
             break s.map_err(|e| e.to_string())?;
@@ -157,7 +157,7 @@ fn fetch(url: &str, to: &Path, seconds: u32, job: &Job) -> Result<(), String> {
         let _ = std::io::Read::read_to_end(e, &mut text);
     }
     let text = String::from_utf8_lossy(&text);
-    Err(format!("нет связи с GitHub ({})", text.lines().last().unwrap_or("причина неизвестна").trim()))
+    Err(tf!("нет связи с GitHub ({})", "no connection to GitHub ({})", text.lines().last().unwrap_or(t!("причина неизвестна", "reason unknown")).trim()))
 }
 
 /// Новая папка во временных файлах, доступная только этому пользователю.
@@ -217,13 +217,13 @@ fn run(c: &mut Command) -> Result<(), String> {
     let name = c.get_program().to_string_lossy().into_owned();
     let out = c.stdin(Stdio::null()).output().map_err(|e| format!("{name}: {e}"))?;
     let err = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() { Ok(()) } else { Err(format!("{name}: {}", err.lines().last().unwrap_or("ошибка").trim())) }
+    if out.status.success() { Ok(()) } else { Err(format!("{name}: {}", err.lines().last().unwrap_or(t!("ошибка", "error")).trim())) }
 }
 
 /// Windows: установщик тихо ставит версию поверх, закрывает и снова запускает значок в трее.
 #[cfg(windows)]
 fn install(file: &Path, _: &Path, _: &Path) -> Result<(), String> {
-    Command::new(file).args(["/SILENT", "/SP-", "/NORESTART"]).spawn().map_err(|e| format!("не запускается установщик: {e}"))?;
+    Command::new(file).args(["/SILENT", "/SP-", "/NORESTART"]).spawn().map_err(|e| tf!("не запускается установщик: {e}", "the installer does not start: {e}"))?;
     // Пока программа работает, её файл не заменить.
     std::process::exit(0)
 }
@@ -240,11 +240,11 @@ fn install(file: &Path, app: &Path, dir: &Path) -> Result<(), String> {
     let res = run(Command::new("ditto").arg(disk.join("Pometka.app")).arg(&new))
         .and_then(|_| run(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&new)))
         .and_then(|_| run(Command::new(new.join("Contents/MacOS/pometka")).arg("--version")))
-        .and_then(|_| std::fs::rename(app, &old).map_err(|e| format!("не заменяется {}: {e}", app.display())))
+        .and_then(|_| std::fs::rename(app, &old).map_err(|e| tf!("не заменяется {}: {e}", "cannot replace {}: {e}", app.display())))
         .and_then(|_| {
             std::fs::rename(&new, app).map_err(|e| {
                 let _ = std::fs::rename(&old, app);
-                format!("не заменяется {}: {e}", app.display())
+                tf!("не заменяется {}: {e}", "cannot replace {}: {e}", app.display())
             })
         });
     let _ = run(Command::new("hdiutil").args(["detach", "-force"]).arg(&disk));
@@ -259,13 +259,13 @@ fn install(file: &Path, app: &Path, dir: &Path) -> Result<(), String> {
 fn install(file: &Path, exe: &Path, dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     run(Command::new("tar").arg("-xzf").arg(file).arg("-C").arg(dir))?;
-    let from = std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.join("pometka").is_file()).ok_or("в архиве нет программы")?;
+    let from = std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).find(|p| p.join("pometka").is_file()).ok_or(t!("в архиве нет программы", "the archive does not contain the program"))?;
     let new = exe.with_file_name(".pometka-new");
     let res = std::fs::copy(from.join("pometka"), &new)
         .and_then(|_| std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)))
         .map_err(|e| format!("{}: {e}", new.display()))
         // Новая версия может не запуститься в старой системе — тогда остаётся прежняя.
-        .and_then(|_| run(Command::new(&new).arg("--version")).map_err(|e| format!("новая версия здесь не запускается: {e}")))
+        .and_then(|_| run(Command::new(&new).arg("--version")).map_err(|e| tf!("новая версия здесь не запускается: {e}", "the new version does not run here: {e}")))
         .and_then(|_| std::fs::rename(&new, exe).map_err(|e| format!("{}: {e}", exe.display())));
     if res.is_err() {
         let _ = std::fs::remove_file(&new);
@@ -287,10 +287,10 @@ fn install(file: &Path, exe: &Path, dir: &Path) -> Result<(), String> {
 
 /// Скачать, сверить и поставить. `at` сообщает долю скачанного; 1 — идёт установка.
 fn apply(r: &Release, job: &Job, at: impl Fn(f32) + Sync) -> Result<(), String> {
-    let to = place().ok_or("эта копия Pometka поставлена не установщиком, обновите её вручную")?;
-    let (url, size, sum) = r.file.as_ref().ok_or("в новой версии нет файла для этой системы")?;
+    let to = place().ok_or(t!("эта копия Pometka поставлена не установщиком, обновите её вручную", "this copy of Pometka was not set up by the installer, update it manually"))?;
+    let (url, size, sum) = r.file.as_ref().ok_or(t!("в новой версии нет файла для этой системы", "the new version has no file for this system"))?;
     if crate::record::busy() {
-        return Err("идёт запись видео, сначала закончите её".into());
+        return Err(t!("идёт запись видео, сначала закончите её", "a video is being recorded, finish it first").into());
     }
     let dir = temp_dir()?;
     let file = dir.join(url.rsplit('/').next().unwrap_or("pometka"));
@@ -308,7 +308,7 @@ fn apply(r: &Release, job: &Job, at: impl Fn(f32) + Sync) -> Result<(), String> 
     })
     .and_then(|_| {
         let same = std::fs::metadata(&file).is_ok_and(|m| m.len() == *size) && sha256(&file).is_ok_and(|s| s == *sum);
-        same.then_some(()).ok_or("файл скачался с ошибкой: контрольная сумма не совпала".into())
+        same.then_some(()).ok_or(t!("файл скачался с ошибкой: контрольная сумма не совпала", "the file was damaged during download: the checksum does not match").into())
     })
     .and_then(|_| {
         at(1.0);
@@ -380,12 +380,12 @@ fn wait_for_offer() -> Option<Release> {
 pub fn console() -> Result<(), String> {
     let r = latest()?;
     if !newer(&r.version, NOW) {
-        println!("pometka {NOW} — последняя версия");
+        println!("{}", tf!("pometka {NOW} — последняя версия", "pometka {NOW} is the latest version"));
         return Ok(());
     }
     println!("pometka {NOW} → {}", r.version);
     apply(&r, &Job::default(), |_| {})?;
-    println!("Готово.");
+    println!("{}", tf!("Готово.", "Done."));
     Ok(())
 }
 
@@ -454,16 +454,22 @@ fn open_page() {
     #[cfg(target_os = "linux")]
     let c = command("xdg-open").arg(PAGE).spawn();
     if let Err(e) = c {
-        eprintln!("pometka: страница не открылась: {e}");
+        eprintln!("{}", tf!("pometka: страница не открылась: {e}", "pometka: the page did not open: {e}"));
     }
 }
 
 /// «Что нового» без разметки: (заголовок ли, текст). Дальше списка файлов не читаем.
-fn plain(notes: &str) -> Vec<(bool, String)> {
+/// Описание на двух языках: сначала русское, потом раздел «### In English».
+fn plain(notes: &str, en: bool) -> Vec<(bool, String)> {
+    const ENGLISH: &str = "### In English";
+    let skip = if en { notes.lines().position(|l| l.trim_end() == ENGLISH).map_or(0, |i| i + 1) } else { 0 };
+    let end = ["### Файлы", "### Files", ENGLISH];
     let link = regex_lite::Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap();
     notes
         .lines()
-        .take_while(|l| *l != "---" && !l.starts_with("### Файлы"))
+        .skip(skip)
+        .skip_while(|l| l.trim().is_empty())
+        .take_while(|l| l.trim_end() != "---" && !end.iter().any(|e| l.starts_with(e)))
         .map(|l| {
             let t = link.replace_all(l.trim_end(), "$1").replace("**", "").replace('`', "");
             let head = t.starts_with('#');
@@ -496,29 +502,29 @@ impl eframe::App for Window {
             };
             match state {
                 State::Checking => {
-                    title(ui, "Проверяю обновления");
+                    title(ui, t!("Проверяю обновления", "Checking for updates"));
                     ui.spinner();
                 }
                 State::Latest => {
-                    title(ui, "У вас последняя версия");
+                    title(ui, t!("У вас последняя версия", "You have the latest version"));
                     ui.label(format!("Pometka {NOW}"));
                     ui.add_space(12.0);
-                    close |= ui.button("Закрыть").clicked();
+                    close |= ui.button(t!("Закрыть", "Close")).clicked();
                 }
                 State::Offer(r) => {
-                    title(ui, &format!("Вышла Pometka {}", r.version));
-                    let how = if self.can { "Настройки и снимки сохранятся." } else { "Эту копию можно обновить только вручную." };
-                    ui.label(RichText::new(format!("У вас {NOW}. {how}")).color(Color32::from_gray(160)));
+                    title(ui, &tf!("Вышла Pometka {}", "Pometka {} is available", r.version));
+                    let how = if self.can { t!("Настройки и снимки сохранятся.", "Settings and screenshots will be kept.") } else { t!("Эту копию можно обновить только вручную.", "This copy can only be updated manually.") };
+                    ui.label(RichText::new(tf!("У вас {NOW}. {how}", "You have {NOW}. {how}")).color(Color32::from_gray(160)));
                     ui.add_space(8.0);
                     let rest = ui.available_height() - 48.0;
                     egui::ScrollArea::vertical().max_height(rest).auto_shrink(false).show(ui, |ui| {
-                        for (head, t) in plain(&r.notes) {
+                        for (head, t) in plain(&r.notes, crate::i18n::en()) {
                             if head { ui.strong(t) } else { ui.label(t) };
                         }
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let main = egui::Button::new(RichText::new(if self.can { "Обновить" } else { "Открыть страницу" }).color(Color32::WHITE)).fill(Color32::from_rgb(0xe1, 0x1d, 0x48));
+                        let main = egui::Button::new(RichText::new(if self.can { t!("Обновить", "Update") } else { t!("Открыть страницу", "Open the page") }).color(Color32::WHITE)).fill(Color32::from_rgb(0xe1, 0x1d, 0x48));
                         if ui.add(main).clicked() {
                             if self.can {
                                 self.install(ctx, r.clone());
@@ -527,35 +533,35 @@ impl eframe::App for Window {
                                 close = true;
                             }
                         }
-                        close |= ui.button("Позже").on_hover_text("Напомнить завтра").clicked();
-                        if ui.button("Пропустить эту версию").on_hover_text("Не напоминать до следующей версии").clicked() {
+                        close |= ui.button(t!("Позже", "Later")).on_hover_text(t!("Напомнить завтра", "Remind me tomorrow")).clicked();
+                        if ui.button(t!("Пропустить эту версию", "Skip this version")).on_hover_text(t!("Не напоминать до следующей версии", "Do not remind me until the next version")).clicked() {
                             remember(unix_now(), &r.version);
                             close = true;
                         }
                     });
                 }
                 State::Loading(p) => {
-                    title(ui, if p < 1.0 { "Скачиваю обновление" } else { "Устанавливаю" });
+                    title(ui, if p < 1.0 { t!("Скачиваю обновление", "Downloading the update") } else { t!("Устанавливаю", "Installing") });
                     ui.add(egui::ProgressBar::new(p).show_percentage());
                 }
                 State::Done(v) => {
-                    title(ui, &format!("Pometka обновлена до {v}"));
+                    title(ui, &tf!("Pometka обновлена до {v}", "Pometka updated to {v}"));
                     if cfg!(target_os = "macos") {
-                        ui.label("При следующем снимке macOS может снова спросить разрешение «Запись экрана». Если Pometka в списке уже есть, выключите и включите её.");
+                        ui.label(t!("При следующем снимке macOS может снова спросить разрешение «Запись экрана». Если Pometka в списке уже есть, выключите и включите её.", "At the next screenshot macOS may ask for the Screen Recording permission again. If Pometka is already in the list, turn it off and on."));
                     }
                     ui.add_space(12.0);
-                    close |= ui.button("Закрыть").clicked();
+                    close |= ui.button(t!("Закрыть", "Close")).clicked();
                 }
                 State::Failed(e) => {
-                    title(ui, "Не получилось обновить");
+                    title(ui, t!("Не получилось обновить", "Could not update"));
                     ui.label(e);
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Скачать вручную").clicked() {
+                        if ui.button(t!("Скачать вручную", "Download manually")).clicked() {
                             open_page();
                             close = true;
                         }
-                        close |= ui.button("Закрыть").clicked();
+                        close |= ui.button(t!("Закрыть", "Close")).clicked();
                     });
                 }
             }
@@ -578,7 +584,7 @@ pub fn window(when_idle: bool) -> Result<(), String> {
     };
     crate::capture::make_dpi_aware();
     let vp = egui::ViewportBuilder::default()
-        .with_title("Pometka — обновление")
+        .with_title(t!("Pometka — обновление", "Pometka — Update"))
         .with_app_id("pometka")
         .with_icon(Arc::new(egui::IconData { rgba: crate::icon::render(64), width: 64, height: 64 }))
         .with_inner_size([520.0, 400.0])
@@ -602,7 +608,7 @@ pub fn window(when_idle: bool) -> Result<(), String> {
     if let Some(w) = last {
         let _ = w.join();
     }
-    res.map_err(|e| format!("не удалось открыть окно: {e}"))
+    res.map_err(|e| tf!("не удалось открыть окно: {e}", "could not open the window: {e}"))
 }
 
 #[cfg(test)]
@@ -638,7 +644,17 @@ mod tests {
 
     #[test]
     fn notes_without_markup() {
-        let t = plain("**Видео.** См. [0.6.2](https://x)\n### Linux\n- Кнопка `V`\n### Файлы\nнет");
+        let t = plain("**Видео.** См. [0.6.2](https://x)\n### Linux\n- Кнопка `V`\n### Файлы\nнет", false);
         assert_eq!(t, [(false, "Видео. См. 0.6.2".into()), (true, "Linux".into()), (false, "•  Кнопка V".into())]);
+    }
+
+    #[test]
+    fn notes_in_two_languages() {
+        let both = "По-русски\n### Файлы\nсписок\n### In English\n\nIn English\n### Linux\n- `V` button\n### Files\nlist";
+        assert_eq!(plain(both, false), [(false, "По-русски".into())]);
+        assert_eq!(plain(both, true), [(false, "In English".into()), (true, "Linux".into()), (false, "•  V button".into())]);
+        // Без английской части показывается что есть.
+        assert_eq!(plain("По-русски\n### In English\nIn English", false), [(false, "По-русски".into())]);
+        assert_eq!(plain("По-русски", true), [(false, "По-русски".into())]);
     }
 }

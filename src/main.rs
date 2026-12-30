@@ -8,6 +8,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod i18n;
+
 mod app;
 mod capture;
 mod icon;
@@ -53,7 +56,7 @@ Pometka — снимки экрана с выделением области и 
       --new-area             вместе с --record — выделить новую область
       --record-screen        то же, но без выделения: записать весь экран — тот, где
                              курсор, а на Wayland выбранный в системном окне
-      --settings             окно настроек: папки, имя файла, горячие клавиши
+      --settings             окно настроек: папки, имя файла, горячие клавиши, язык
       --check-update         окно обновления: есть ли новая версия, и поставить её
       --update               то же без окна, из терминала
       --delay СЕК            задержка перед снимком
@@ -67,6 +70,43 @@ Pometka — снимки экрана с выделением области и 
       --demo ШxВ             тестовая картинка вместо снимка (для проверки)
       --demo-overlay ШxВ     тестовый «рабочий стол» из двух мониторов в обычном окне
   -V, --version              показать версию
+  -h, --help
+";
+
+const HELP_EN: &str = "\
+Pometka — screenshots with area selection and annotations
+
+Without arguments: a screenshot of all monitors and area selection on top of the screen
+(drag — an area, click — a whole monitor, Ctrl+A — all screens).
+On Wayland the system takes the screenshot: the first time it may ask for permission.
+On macOS the screen under the cursor is captured (needs the Screen Recording permission).
+
+  -f, --filename FILE        open an image in the editor window (\"-\" reads from stdin)
+  -o, --output-filename TEMPLATE  name for Ctrl+S (strftime), by default
+                             pometka-%Y-%m-%d_%H-%M-%S.png in Pictures/Screenshots
+      --last                 screenshot with the last area already selected
+      --text                 select an area and copy the text and QR codes in it;
+                             with -f — recognize an image from a file
+      --record               record an area as video (up to 60 seconds): a panel with the
+                             last area and sound, the first time — a selection;
+                             run again to start the recording, once more to stop it
+      --new-area             with --record — select a new area
+      --record-screen        the same without a selection: record the whole screen, the one
+                             with the cursor, or on Wayland the one chosen in the system window
+      --settings             settings window: folders, file name, hotkeys, language
+      --check-update         update window: is there a new version, and install it
+      --update               the same without a window, from the terminal
+      --delay SEC            delay before the screenshot
+      --fullscreen           open the file full screen
+      --early-exit           close after copying or saving
+      --tray                 background mode: Windows — tray icon and Print Screen;
+                             macOS — menu bar icon and ⌘⇧2; Linux (X11) —
+                             Print Screen; on Wayland assign a hotkey to the
+                             pometka command in the desktop settings
+      --quit-tray            close the background mode
+      --demo WxH             test image instead of a screenshot (for checks)
+      --demo-overlay WxH     test “desktop” of two monitors in an ordinary window
+  -V, --version              show the version
   -h, --help
 ";
 
@@ -121,9 +161,10 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
+    i18n::set(&settings::Settings::load().lang);
     let mut args = pico_args::Arguments::from_env();
     if args.contains(["-h", "--help"]) {
-        print!("{HELP}");
+        print!("{}", if i18n::en() { HELP_EN } else { HELP });
         return;
     }
     if args.contains(["-V", "--version"]) {
@@ -155,7 +196,7 @@ fn main() {
         let as_app = false;
         if as_app || args.contains("--tray") {
             if let Err(e) = background::run() {
-                fail(&format!("фоновый режим: {e}"));
+                fail(&tf!("фоновый режим: {e}", "background mode: {e}"));
             }
             return;
         }
@@ -254,7 +295,7 @@ fn main() {
         }
     } else if let Some(p) = &pick {
         // Кадр записываемого экрана: окно на весь экран, как при снимке.
-        let img = image::open(p).unwrap_or_else(|e| fail(&format!("не открывается кадр экрана: {e}"))).to_rgba8();
+        let img = image::open(p).unwrap_or_else(|e| fail(&tf!("не открывается кадр экрана: {e}", "cannot open the screen frame: {e}"))).to_rgba8();
         let (w, h) = img.dimensions();
         overlay = Some(app::Overlay {
             origin: (0, 0),
@@ -274,7 +315,7 @@ fn main() {
         } else {
             image::open(f).map_err(|e| e.to_string())
         };
-        loaded.unwrap_or_else(|e| fail(&format!("не удалось открыть {f}: {e}"))).to_rgba8()
+        loaded.unwrap_or_else(|e| fail(&tf!("не удалось открыть {f}: {e}", "could not open {f}: {e}"))).to_rgba8()
     } else {
         if let Some(d) = delay {
             std::thread::sleep(std::time::Duration::from_secs_f32(d));
@@ -384,21 +425,25 @@ fn main() {
     let script = script::Script::from_env();
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     if let Err(e) = eframe::run_native("Pometka", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, img, opts, script))))) {
-        fail(&format!("не удалось открыть окно: {e}"));
+        fail(&tf!("не удалось открыть окно: {e}", "could not open the window: {e}"));
     }
+}
+
+fn settings_title() -> &'static str {
+    t!("Pometka — настройки", "Pometka — Settings")
 }
 
 fn settings_window() {
     capture::make_dpi_aware();
     let vp = eframe::egui::ViewportBuilder::default()
-        .with_title("Pometka — настройки")
+        .with_title(settings_title())
         .with_app_id("pometka")
         .with_icon(std::sync::Arc::new(eframe::egui::IconData { rgba: icon::render(64), width: 64, height: 64 }))
-        .with_inner_size([540.0, if wayland() { 700.0 } else { 620.0 }])
+        .with_inner_size([540.0, if wayland() { 665.0 } else { 575.0 }])
         .with_resizable(false);
     let native = eframe::NativeOptions { viewport: vp, ..Default::default() };
     if let Err(e) = eframe::run_native("Pometka settings", native, Box::new(|cc| Ok(Box::new(settings::Window::new(cc))))) {
-        fail(&format!("не удалось открыть окно: {e}"));
+        fail(&tf!("не удалось открыть окно: {e}", "could not open the window: {e}"));
     }
 }
 

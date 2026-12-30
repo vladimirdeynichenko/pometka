@@ -45,7 +45,7 @@ window() { # дождаться окна с таким заголовком
 # на обычном снимке, last — --record с запомненной областью, new — с новой, screen — весь экран
 record() {
   rm -f "$W"/video/*
-  printf 'video_folder=%s/video\nsound=%s\nmic=%s\n' "$W" "$1" "$2" >"$W/pometka/settings.ini"
+  printf 'lang=ru\nvideo_folder=%s/video\nsound=%s\nmic=%s\n' "$W" "$1" "$2" >"$W/pometka/settings.ini"
   local size=640,360
   if [[ $4 == button ]]; then
     POMETKA_SCRIPT="$W/x.png|wait=1;drag=200,150,840,510;wait=0.3;record" "$exe" 2>"$W/pometka.txt" &

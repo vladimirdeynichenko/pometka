@@ -37,7 +37,7 @@ BEGIN
   BEGIN
     BLOCK "041904B0"
     BEGIN
-      VALUE "FileDescription", "Pometka — аннотирование скриншотов"
+      VALUE "FileDescription", "Pometka — screenshots and annotations"
       VALUE "ProductName", "Pometka"
       VALUE "FileVersion", "{version}"
       VALUE "ProductVersion", "{version}"

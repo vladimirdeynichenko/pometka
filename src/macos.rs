@@ -47,8 +47,8 @@ pub fn screen_access() -> Result<(), String> {
     unsafe {
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess();
-            return Err("Разрешите Pometka запись экрана: Системные настройки → Конфиденциальность и безопасность → \
-                        Запись экрана и системного аудио, затем попробуйте снова."
+            return Err(t!("Разрешите Pometka запись экрана: Системные настройки → Конфиденциальность и безопасность → \
+                        Запись экрана и системного аудио, затем попробуйте снова.", "Allow Pometka to record the screen: System Settings › Privacy & Security › Screen & System Audio Recording, then try again.")
                 .into());
         }
     }
@@ -57,7 +57,7 @@ pub fn screen_access() -> Result<(), String> {
 
 pub fn capture_desktop() -> Result<Desktop, String> {
     screen_access()?;
-    let ids = CGDisplay::active_displays().map_err(|e| format!("не удалось получить список дисплеев: {e}"))?;
+    let ids = CGDisplay::active_displays().map_err(|e| tf!("не удалось получить список дисплеев: {e}", "could not get the list of displays: {e}"))?;
     let cur = cursor_points();
     let display = ids
         .iter()
@@ -68,7 +68,7 @@ pub fn capture_desktop() -> Result<Desktop, String> {
         })
         .unwrap_or_else(CGDisplay::main);
     let bounds = display.bounds();
-    let cg = display.image().ok_or("снимок экрана не удался (CGDisplayCreateImage)")?;
+    let cg = display.image().ok_or(t!("снимок экрана не удался (CGDisplayCreateImage)", "the screenshot failed (CGDisplayCreateImage)"))?;
     let (w, h) = (cg.width() as u32, cg.height() as u32);
     let bpr = cg.bytes_per_row();
     let data = cg.data();
@@ -417,14 +417,14 @@ fn build_icon(t: &Tray) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
     let menu = Menu::new();
     let title = |text: &str, h: &Hotkey| if h.is_set() { format!("{text}   {}", h.label()) } else { text.to_string() };
-    let shot = MenuItem::with_id(t.shot_id.clone(), title("Снимок экрана", &t.settings.hotkey), true, None);
-    let last = MenuItem::with_id(t.last_id.clone(), title("Снимок прошлой области", &t.settings.repeat), true, None);
-    let text = MenuItem::with_id("text", title("Скопировать текст или QR-код", &t.settings.text), true, None);
-    let record = MenuItem::with_id("record", title("Записать область на видео", &t.settings.record), true, None);
-    let screen = MenuItem::with_id("record_screen", title("Записать весь экран на видео", &t.settings.record_screen), true, None);
-    let set = MenuItem::with_id(t.settings_id.clone(), "Настройки…", true, None);
-    let update = MenuItem::with_id("update", "Проверить обновления", true, None);
-    let quit = MenuItem::with_id(t.quit_id.clone(), "Выход", true, None);
+    let shot = MenuItem::with_id(t.shot_id.clone(), title(t!("Снимок экрана", "Take Screenshot"), &t.settings.hotkey), true, None);
+    let last = MenuItem::with_id(t.last_id.clone(), title(t!("Снимок прошлой области", "Screenshot of Last Area"), &t.settings.repeat), true, None);
+    let text = MenuItem::with_id("text", title(t!("Скопировать текст или QR-код", "Copy Text or QR Code"), &t.settings.text), true, None);
+    let record = MenuItem::with_id("record", title(t!("Записать область на видео", "Record Area as Video"), &t.settings.record), true, None);
+    let screen = MenuItem::with_id("record_screen", title(t!("Записать весь экран на видео", "Record Whole Screen as Video"), &t.settings.record_screen), true, None);
+    let set = MenuItem::with_id(t.settings_id.clone(), t!("Настройки…", "Settings…"), true, None);
+    let update = MenuItem::with_id("update", t!("Проверить обновления", "Check for Updates"), true, None);
+    let quit = MenuItem::with_id(t.quit_id.clone(), t!("Выход", "Quit"), true, None);
     let _ = menu.append_items(&[&shot, &last, &text, &record, &screen, &PredefinedMenuItem::separator(), &set, &update, &t.auto_item, &PredefinedMenuItem::separator(), &quit]);
     let n = 44;
     let icon = tray_icon::Icon::from_rgba(crate::icon::render(n), n as u32, n as u32).ok()?;
@@ -449,7 +449,7 @@ pub fn run() -> Result<(), String> {
     let register = |h: &Hotkey| {
         let key = mac_key(h)?;
         if let Err(e) = manager.as_ref()?.register(key) {
-            eprintln!("pometka: горячая клавиша {} занята: {e}", h.label());
+            eprintln!("{}", tf!("pometka: горячая клавиша {} занята: {e}", "pometka: hotkey {} is taken: {e}", h.label()));
         }
         Some(key.id())
     };
@@ -459,7 +459,7 @@ pub fn run() -> Result<(), String> {
     let mut tray = Tray {
         _icon: None,
         shot_id: tray_icon::menu::MenuId::new("shot"),
-        auto_item: tray_icon::menu::CheckMenuItem::with_id("auto", "Запускать при входе в систему", true, autostart_enabled(), None),
+        auto_item: tray_icon::menu::CheckMenuItem::with_id("auto", t!("Запускать при входе в систему", "Start at Login"), true, autostart_enabled(), None),
         quit_id: tray_icon::menu::MenuId::new("quit"),
         last_id: tray_icon::menu::MenuId::new("last"),
         settings_id: tray_icon::menu::MenuId::new("settings"),

@@ -80,7 +80,7 @@ pub fn make_dpi_aware() {}
 fn grab(left: i32, top: i32, w: i32, h: i32) -> Result<RgbaImage, String> {
     use windows::Win32::Graphics::Gdi::*;
     if w <= 0 || h <= 0 {
-        return Err("пустая область экрана".into());
+        return Err(t!("пустая область экрана", "the screen area is empty").into());
     }
     unsafe {
         let screen = GetDC(None);
@@ -108,13 +108,13 @@ fn grab(left: i32, top: i32, w: i32, h: i32) -> Result<RgbaImage, String> {
         ReleaseDC(None, screen);
         ok.map_err(|e| format!("BitBlt: {e}"))?;
         if lines == 0 {
-            return Err("GetDIBits вернул 0 строк".into());
+            return Err(t!("GetDIBits вернул 0 строк", "GetDIBits returned 0 lines").into());
         }
         for p in buf.chunks_exact_mut(4) {
             p.swap(0, 2);
             p[3] = 255;
         }
-        RgbaImage::from_raw(w as u32, h as u32, buf).ok_or_else(|| "буфер".into())
+        RgbaImage::from_raw(w as u32, h as u32, buf).ok_or_else(|| t!("буфер", "buffer").into())
     }
 }
 
@@ -157,7 +157,7 @@ pub fn capture_desktop() -> Result<Desktop, String> {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn capture_desktop() -> Result<Desktop, String> {
-    Err("захват экрана на этой системе не поддерживается; передайте файл: pometka -f файл.png".into())
+    Err(t!("захват экрана на этой системе не поддерживается; передайте файл: pometka -f файл.png", "screen capture is not supported on this system; pass a file: pometka -f file.png").into())
 }
 
 /// Ставит окно поверх всех точно на прямоугольник в физических пикселях.

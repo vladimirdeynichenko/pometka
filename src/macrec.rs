@@ -63,12 +63,12 @@ unsafe fn text(s: &str) -> Id {
 
 unsafe fn error(e: Id) -> String {
     if e.is_null() {
-        return "неизвестная ошибка".into();
+        return t!("неизвестная ошибка", "unknown error").into();
     }
     let s: Id = msg_send![e, localizedDescription];
     let p: *const c_char = if s.is_null() { std::ptr::null() } else { msg_send![s, UTF8String] };
     let code: isize = msg_send![e, code];
-    if p.is_null() { format!("код {code}") } else { format!("{} (код {code})", CStr::from_ptr(p).to_string_lossy()) }
+    if p.is_null() { tf!("код {code}", "code {code}") } else { tf!("{} (код {code})", "{} (code {code})", CStr::from_ptr(p).to_string_lossy()) }
 }
 
 extern "C" fn finished(_: Id, _: Sel, _output: Id, _url: Id, _from: Id, err: Id) {
@@ -108,7 +108,7 @@ impl Own {
     /// Область — в пунктах, начало в левом верхнем углу главного экрана.
     pub fn start([x, y, w, h]: [i32; 4], path: &Path, mic: bool, fps: i32) -> Result<Own, String> {
         let (cx, cy) = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0);
-        let ids = CGDisplay::active_displays().map_err(|e| format!("нет списка дисплеев: {e}"))?;
+        let ids = CGDisplay::active_displays().map_err(|e| tf!("нет списка дисплеев: {e}", "no list of displays: {e}"))?;
         let id = ids.iter().copied().find(|&id| {
             let b = CGDisplay::new(id).bounds();
             cx >= b.origin.x && cy >= b.origin.y && cx < b.origin.x + b.size.width && cy < b.origin.y + b.size.height
@@ -125,26 +125,26 @@ impl Own {
             let screen: Id = msg_send![class!(AVCaptureScreenInput), alloc];
             let screen: Id = msg_send![screen, initWithDisplayID: id];
             if session.is_null() || screen.is_null() {
-                return Err("AVFoundation не даёт доступ к экрану".into());
+                return Err(t!("AVFoundation не даёт доступ к экрану", "AVFoundation gives no access to the screen").into());
             }
             let _: () = msg_send![screen, setCropRect: crop];
             let _: () = msg_send![screen, setCapturesCursor: Bool::YES];
             let _: () = msg_send![screen, setMinFrameDuration: CmTime { value: 1, scale: fps, flags: 1, epoch: 0 }];
             let can: Bool = msg_send![session, canAddInput: screen];
             if !can.as_bool() {
-                return Err("AVFoundation не принимает экран как источник".into());
+                return Err(t!("AVFoundation не принимает экран как источник", "AVFoundation does not accept the screen as a source").into());
             }
             let _: () = msg_send![session, addInput: screen];
 
             if mic {
                 let dev: Id = msg_send![class!(AVCaptureDevice), defaultDeviceWithMediaType: text("soun")];
                 if dev.is_null() {
-                    return Err("микрофон не найден".into());
+                    return Err(t!("микрофон не найден", "no microphone found").into());
                 }
                 let mut err: Id = std::ptr::null_mut();
                 let input: Id = msg_send![class!(AVCaptureDeviceInput), deviceInputWithDevice: dev, error: &mut err];
                 if input.is_null() {
-                    return Err(format!("микрофон: {}", error(err)));
+                    return Err(tf!("микрофон: {}", "microphone: {}", error(err)));
                 }
                 let can: Bool = msg_send![session, canAddInput: input];
                 if can.as_bool() {
@@ -157,7 +157,7 @@ impl Own {
             let _: () = msg_send![output, setMovieFragmentInterval: CmTime { value: 0, scale: 0, flags: 0, epoch: 0 }];
             let can: Bool = msg_send![session, canAddOutput: output];
             if !can.as_bool() {
-                return Err("AVFoundation не может писать видео в файл".into());
+                return Err(t!("AVFoundation не может писать видео в файл", "AVFoundation cannot write video to a file").into());
             }
             let _: () = msg_send![session, addOutput: output];
             // Запуск блокирует поток, а панель должна жить.
@@ -177,9 +177,9 @@ impl Own {
             let running: Bool = msg_send![self.session, isRunning];
             let link: Id = msg_send![self.output, connectionWithMediaType: text("vide")];
             if !running.as_bool() || link.is_null() {
-                return Err("запись не запускается".into());
+                return Err(t!("запись не запускается", "recording does not start").into());
             }
-            let class = delegate_class().ok_or("нет класса для записи")?;
+            let class = delegate_class().ok_or(t!("нет класса для записи", "no class for recording"))?;
             let delegate: Id = msg_send![class, new];
             let url: Id = msg_send![class!(NSURL), fileURLWithPath: text(&path.to_string_lossy())];
             let _: () = msg_send![self.output, startRecordingToOutputFileURL: url, recordingDelegate: delegate];
@@ -205,13 +205,13 @@ impl Own {
     pub fn finished(&mut self, path: &Path) -> Option<Result<(), String>> {
         if !self.recording {
             if self.stopped.is_some() {
-                return Some(Err("остановлено раньше, чем началась запись".into()));
+                return Some(Err(t!("остановлено раньше, чем началась запись", "stopped before the recording began").into()));
             }
             if self.ready.load(Ordering::Acquire) {
                 return self.begin(path).err().map(Err);
             }
             let slow = self.began.elapsed() > Duration::from_secs(15);
-            return slow.then(|| Err("система не ответила за 15 секунд. Проверьте, что Pometka разрешена запись экрана".into()));
+            return slow.then(|| Err(t!("система не ответила за 15 секунд. Проверьте, что Pometka разрешена запись экрана", "the system did not respond within 15 seconds. Check that Pometka is allowed to record the screen").into()));
         }
         let told = DONE.lock().ok().and_then(|mut d| d.take());
         let res = match told {
@@ -221,7 +221,7 @@ impl Own {
                 if self.stopped?.elapsed() < Duration::from_secs(10) {
                     return None;
                 }
-                "запись не закрыла файл".into()
+                t!("запись не закрыла файл", "the recording did not close the file").into()
             }
         };
         let s = self.session as usize;
@@ -232,6 +232,6 @@ impl Own {
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
             return Some(Ok(()));
         }
-        Some(Err(if res.is_empty() { "AVFoundation не создала файл".into() } else { res }))
+        Some(Err(if res.is_empty() { t!("AVFoundation не создала файл", "AVFoundation did not create the file").into() } else { res }))
     }
 }

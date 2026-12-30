@@ -65,7 +65,7 @@ pub fn remember(area: Area, screen: Area, whole: bool) {
 
 pub fn spawn(area: Area, monitor: Area, flags: i32) -> Result<(), String> {
     if area[2] < 64 || area[3] < 64 {
-        return Err("Для видео нужна область не меньше 64×64".into());
+        return Err(t!("Для видео нужна область не меньше 64×64", "Video needs an area of at least 64×64").into());
     }
     if PICK.load(std::sync::atomic::Ordering::Relaxed) {
         println!("{}", area.map(|v| v.to_string()).join(","));
@@ -74,7 +74,7 @@ pub fn spawn(area: Area, monitor: Area, flags: i32) -> Result<(), String> {
     check()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let spec = area.iter().chain(&monitor).chain(&[flags]).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
-    std::process::Command::new(exe).args(["--recorder", &spec]).env_remove("POMETKA_SCRIPT").spawn().map(|_| ()).map_err(|e| format!("Запись не запускается: {e}"))
+    std::process::Command::new(exe).args(["--recorder", &spec]).env_remove("POMETKA_SCRIPT").spawn().map(|_| ()).map_err(|e| tf!("Запись не запускается: {e}", "Recording does not start: {e}"))
 }
 
 // ---------- Остановка той же клавишей ----------
@@ -138,7 +138,7 @@ struct Panel {
 pub fn new_file() -> (PathBuf, PathBuf) {
     let dir = crate::settings::Settings::load().video_folder();
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        crate::fail(&format!("не создаётся папка видео {}: {e}", dir.display()));
+        crate::fail(&tf!("не создаётся папка видео {}: {e}", "cannot create the video folder {}: {e}", dir.display()));
     }
     let path = dir.join(crate::settings::expand("pometka-%Y-%m-%d_%H-%M-%S").unwrap_or_default() + engine::EXT);
     (dir, path)
@@ -150,7 +150,7 @@ pub fn run(spec: &str) {
     let spec = spec.trim_start_matches("ask:");
     let v: Vec<i32> = spec.split(',').filter_map(|n| n.trim().parse().ok()).collect();
     let flags = v.get(8).copied().unwrap_or(0);
-    let Some(&[x, y, w, h, mx, my, mw, mh]) = v.get(..8) else { crate::fail("неверная область записи") };
+    let Some(&[x, y, w, h, mx, my, mw, mh]) = v.get(..8) else { crate::fail(t!("неверная область записи", "wrong recording area")) };
     #[cfg(target_os = "linux")]
     if !ask && crate::linux::is_wayland() {
         return crate::wayrec::run(Some(([x, y, w, h], [mw, mh])), false, false);
@@ -166,7 +166,7 @@ pub fn run(spec: &str) {
     let at = place(zone, mon, PANEL);
     let size = if ask { PANEL + ASK } else { PANEL };
     let vp = egui::ViewportBuilder::default()
-        .with_title("Pometka — запись")
+        .with_title(t!("Pometka — запись", "Pometka — recording"))
         .with_app_id("pometka")
         .with_icon(std::sync::Arc::new(egui::IconData { rgba: crate::icon::render(64), width: 64, height: 64 }))
         .with_decorations(false)
@@ -200,7 +200,7 @@ pub fn run(spec: &str) {
     );
     let _ = std::fs::remove_file(mark("on"));
     if let Err(e) = res {
-        crate::fail(&format!("не удалось открыть окно: {e}"));
+        crate::fail(&tf!("не удалось открыть окно: {e}", "could not open the window: {e}"));
     }
 }
 
@@ -271,9 +271,9 @@ impl Panel {
             }
             ui.vertical(|ui| {
                 let [_, _, w, h] = self.area;
-                let what = if self.area == self.screen { "Весь экран" } else { "Область" };
+                let what = if self.area == self.screen { t!("Весь экран", "Whole screen") } else { t!("Область", "Area") };
                 ui.label(format!("{what}  {w}×{h}"));
-                ui.label(RichText::new("Остановить: снова запустить запись или нажать значок записи на панели системы").size(12.0).color(Color32::from_gray(170)));
+                ui.label(RichText::new(t!("Остановить: снова запустить запись или нажать значок записи на панели системы", "To stop: run the recording again or click the recording icon on the system panel")).size(12.0).color(Color32::from_gray(170)));
             });
         });
     }
@@ -322,11 +322,11 @@ impl Panel {
     /// Кнопки звука справа налево; вернёт нажатую.
     fn sound_buttons(&self, ui: &mut egui::Ui) -> Option<usize> {
         let mut flip = None;
-        let tip = |what: &str, on: bool| format!("{what}: {}", if on { "записывается, нажмите, чтобы выключить" } else { "не записывается, нажмите, чтобы включить" });
-        if action_button(ui, Action::Mic(self.on[1]), self.on[1], true, &tip("Микрофон", self.on[1])) {
+        let tip = |what: &str, on: bool| format!("{what}: {}", if on { t!("записывается, нажмите, чтобы выключить", "recorded, click to turn off") } else { t!("не записывается, нажмите, чтобы включить", "not recorded, click to turn on") });
+        if action_button(ui, Action::Mic(self.on[1]), self.on[1], true, &tip(t!("Микрофон", "Microphone"), self.on[1])) {
             flip = Some(1);
         }
-        if engine::SYSTEM_SOUND && action_button(ui, Action::Sound(self.on[0]), self.on[0], true, &tip("Звук компьютера", self.on[0])) {
+        if engine::SYSTEM_SOUND && action_button(ui, Action::Sound(self.on[0]), self.on[0], true, &tip(t!("Звук компьютера", "Computer sound"), self.on[0])) {
             flip = Some(0);
         }
         flip
@@ -367,7 +367,7 @@ impl eframe::App for Panel {
                     let _ = std::fs::remove_file(&self.path);
                     crate::fail(&e);
                 }
-                eprintln!("pometka: видео {}", self.path.display());
+                eprintln!("{}", tf!("pometka: видео {}", "pometka: video {}", self.path.display()));
                 self.stage = Stage::Done(Instant::now());
             }
         }
@@ -392,21 +392,21 @@ impl eframe::App for Panel {
                     let mut flip = None;
                     let (mut swap, mut other) = (false, false);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        leave = action_button(ui, Action::Cancel, false, true, "Закрыть без записи (Esc)");
+                        leave = action_button(ui, Action::Cancel, false, true, t!("Закрыть без записи (Esc)", "Close without recording (Esc)"));
                         start = start_button(ui);
                         ui.add_space(4.0);
                         flip = self.sound_buttons(ui);
                         if self.swap.is_some() {
-                            let tip = if self.whole() { "Записать выделенную область" } else { "Записать весь экран" };
+                            let tip = if self.whole() { t!("Записать выделенную область", "Record the selected area") } else { t!("Записать весь экран", "Record the whole screen") };
                             swap = action_button(ui, Action::Screen, self.whole(), true, tip);
                         }
-                        other = action_button(ui, Action::Area, false, true, "Выбрать другую область");
+                        other = action_button(ui, Action::Area, false, true, t!("Выбрать другую область", "Select another area"));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let what = match [self.on[0] && engine::SYSTEM_SOUND, self.on[1]] {
-                                [true, true] => "Звук и микрофон",
-                                [true, false] => "Звук компьютера",
-                                [false, true] => "Микрофон",
-                                _ => "Без звука",
+                                [true, true] => t!("Звук и микрофон", "Sound and mic"),
+                                [true, false] => t!("Звук компьютера", "Computer sound"),
+                                [false, true] => t!("Микрофон", "Microphone"),
+                                _ => t!("Без звука", "No sound"),
                             };
                             ui.label(RichText::new(what).color(Color32::from_gray(190)));
                         });
@@ -444,17 +444,17 @@ impl eframe::App for Panel {
                     let mut act = None;
                     let mut flip = None;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(ui, Action::Cancel, false, true, "Отменить и удалить запись") {
+                        if action_button(ui, Action::Cancel, false, true, t!("Отменить и удалить запись", "Cancel and delete the recording")) {
                             act = Some(true);
                         }
-                        if action_button(ui, Action::Stop, false, true, "Остановить и сохранить") {
+                        if action_button(ui, Action::Stop, false, true, t!("Остановить и сохранить", "Stop and save")) {
                             act = Some(false);
                         }
                         if engine::LIVE_SOUND {
                             flip = self.sound_buttons(ui);
                         } else {
                             // Звук выбран до начала: показать, что пишется.
-                            for (on, icon, tip) in [(self.on[1], Action::Mic(true), "Микрофон записывается"), (self.on[0] && engine::SYSTEM_SOUND, Action::Sound(true), "Звук компьютера записывается")] {
+                            for (on, icon, tip) in [(self.on[1], Action::Mic(true), t!("Микрофон записывается", "Microphone is being recorded")), (self.on[0] && engine::SYSTEM_SOUND, Action::Sound(true), t!("Звук компьютера записывается", "Computer sound is being recorded"))] {
                                 if on {
                                     let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
                                     paint_action(ui.painter(), r.shrink(6.0), icon, Color32::from_gray(200));
@@ -472,19 +472,19 @@ impl eframe::App for Panel {
                 }
                 Stage::Ending(_) => {
                     ui.spinner();
-                    ui.label("Сохраняю видео…");
+                    ui.label(t!("Сохраняю видео…", "Saving the video…"));
                 }
                 Stage::Done(_) => {
                     let mut close = false;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close |= action_button(ui, Action::Cancel, false, true, "Закрыть");
-                        if action_button(ui, Action::Open, false, true, "Показать видео в папке") {
+                        close |= action_button(ui, Action::Cancel, false, true, t!("Закрыть", "Close"));
+                        if action_button(ui, Action::Open, false, true, t!("Показать видео в папке", "Show the video in its folder")) {
                             reveal(&self.path);
                             close = true;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let name = self.path.file_name().unwrap_or_default().to_string_lossy();
-                            ui.add(egui::Label::new(format!("Готово: {name}")).truncate()).on_hover_text(self.path.display().to_string());
+                            ui.add(egui::Label::new(tf!("Готово: {name}", "Done: {name}")).truncate()).on_hover_text(self.path.display().to_string());
                         });
                     });
                     if close {
@@ -539,8 +539,8 @@ fn start_button(ui: &mut egui::Ui) -> bool {
     let red = if resp.hovered() { Color32::from_rgb(0xf2, 0x3a, 0x40) } else { Color32::from_rgb(0xd8, 0x1a, 0x21) };
     ui.painter().rect_filled(r, 6.0f32, red);
     ui.painter().circle_filled(pos2(r.min.x + 16.0, r.center().y), 5.0, Color32::WHITE);
-    ui.painter().text(pos2(r.min.x + 28.0, r.center().y), egui::Align2::LEFT_CENTER, "Начать", egui::FontId::proportional(14.0), Color32::WHITE);
-    resp.on_hover_text(format!("Начать запись, до {LIMIT} секунд (Enter)")).clicked()
+    ui.painter().text(pos2(r.min.x + 28.0, r.center().y), egui::Align2::LEFT_CENTER, t!("Начать", "Start"), egui::FontId::proportional(14.0), Color32::WHITE);
+    resp.on_hover_text(tf!("Начать запись, до {LIMIT} секунд (Enter)", "Start recording, up to {LIMIT} seconds (Enter)")).clicked()
 }
 
 /// Показать файл в проводнике.
@@ -584,7 +584,7 @@ impl Outer {
                 if let Some(e) = self.child.stderr.as_mut() {
                     let _ = e.read_to_string(&mut s);
                 }
-                Some(Err(format!("Видео не записалось. {who}: {code}\n{}", s.trim())))
+                Some(Err(tf!("Видео не записалось. {who}: {code}\n{}", "The video was not recorded. {who}: {code}\n{}", s.trim())))
             }
         }
     }
@@ -638,7 +638,7 @@ mod engine {
             let (s, b, p) = (stop.clone(), began.clone(), path.to_path_buf());
             std::thread::spawn(move || {
                 let res = unsafe { write(area, &p, &s, &b, &sh) };
-                let _ = tx.send(res.map_err(|e| format!("Видео не записалось: {}", e.message())));
+                let _ = tx.send(res.map_err(|e| tf!("Видео не записалось: {}", "The video was not recorded: {}", e.message())));
             });
             Ok(Rec { shared, stop, began, rx })
         }
@@ -667,7 +667,7 @@ mod engine {
             match self.rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Запись прервалась".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(t!("Запись прервалась", "The recording was interrupted").into())),
             }
         }
     }
@@ -842,10 +842,10 @@ mod engine {
         let mut hear = |end: Option<Duration>| -> WinResult<()> {
             let on = [0, 1].map(|i| shared.on[i].load(Ordering::Relaxed));
             let failed = |i: usize, e: windows::core::Error| {
-                eprintln!("pometka: звук: {e}");
+                eprintln!("{}", tf!("pometka: звук: {e}", "pometka: sound: {e}"));
                 shared.on[i].store(false, Ordering::Relaxed);
                 if let Ok(mut t) = shared.trouble.lock() {
-                    *t = Some((i, if i == 1 { "Микрофон недоступен".into() } else { "Звук недоступен".into() }));
+                    *t = Some((i, if i == 1 { t!("Микрофон недоступен", "Microphone unavailable").into() } else { t!("Звук недоступен", "Sound unavailable").into() }));
                 }
             };
             let Some(audio) = audio else {
@@ -981,7 +981,7 @@ mod engine {
         if crate::linux::is_wayland() {
             return crate::wayrec::check();
         }
-        Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| "Для записи видео установите ffmpeg, например: sudo apt install ffmpeg".into())
+        Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ()).map_err(|_| t!("Для записи видео установите ffmpeg, например: sudo apt install ffmpeg", "To record video, install ffmpeg, for example: sudo apt install ffmpeg").into())
     }
 
     pub struct Rec {
@@ -1031,7 +1031,7 @@ mod engine {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("ffmpeg не запускается: {e}"))?;
+                .map_err(|e| tf!("ffmpeg не запускается: {e}", "ffmpeg does not start: {e}"))?;
             Ok(Outer { child, began: Instant::now() })
         }
 
@@ -1060,7 +1060,7 @@ mod engine {
                 self.on = [false; 2];
                 if let Ok(run) = Self::ffmpeg(self.area, &self.path, self.on) {
                     self.run = run;
-                    self.trouble = Some((bad, "Звук недоступен".into()));
+                    self.trouble = Some((bad, t!("Звук недоступен", "Sound unavailable").into()));
                     r = None;
                 }
             }
@@ -1151,7 +1151,7 @@ mod engine {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("screencapture не запускается: {e}"))?;
+                .map_err(|e| tf!("screencapture не запускается: {e}", "screencapture does not start: {e}"))?;
             Ok(Rec { run: Outer { child, began: Instant::now() }, own: None, area, path: path.into(), mic: on[1], stopped: None, gone: None })
         }
 
@@ -1209,7 +1209,7 @@ mod engine {
             // Отказала, не дождавшись остановки: записать самим.
             if let (Err(first), None) = (&res, self.stopped) {
                 let first = first.trim().to_string();
-                eprintln!("pometka: {first}\npometka: записываю через AVFoundation");
+                eprintln!("{}", tf!("pometka: {first}\npometka: записываю через AVFoundation", "pometka: {first}\npometka: recording through AVFoundation"));
                 match crate::macrec::Own::start(self.area, &self.path, self.mic, FPS as i32) {
                     Ok(own) => {
                         self.own = Some((own, first));
@@ -1218,7 +1218,7 @@ mod engine {
                     Err(e) => res = Err(format!("{first}\nAVFoundation: {e}")),
                 }
             }
-            Some(res.map_err(|e| if self.mic { format!("{}\nПроверьте, что Pometka разрешён микрофон, или выключите его на панели.", e.trim()) } else { e.trim().into() }))
+            Some(res.map_err(|e| if self.mic { tf!("{}\nПроверьте, что Pometka разрешён микрофон, или выключите его на панели.", "{}\nCheck that Pometka is allowed to use the microphone, or turn it off on the panel.", e.trim()) } else { e.trim().into() }))
         }
     }
 

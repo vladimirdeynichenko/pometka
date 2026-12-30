@@ -60,7 +60,7 @@ pub fn quit() {
     }
 }
 
-/// Окно настроек сохранило новые клавиши — перечитать их.
+/// Окно настроек сохранило новые клавиши или язык — перечитать их.
 pub fn reload() {
     unsafe {
         if let Ok(h) = FindWindowW(CLASS, None) {
@@ -82,6 +82,7 @@ fn pack(h: &Hotkey) -> u32 {
 
 fn load_keys() {
     let s = Settings::load();
+    crate::i18n::set(&s.lang);
     for (k, h) in KEYS.iter().zip([&s.hotkey, &s.repeat, &s.text, &s.record, &s.record_screen]) {
         k.store(pack(h), Ordering::Relaxed);
     }
@@ -149,7 +150,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         }
     }
     let key = Settings::load().hotkey;
-    let tip = if key.is_set() { format!("Pometka — снимок: {}", key.label()) } else { "Pometka".into() };
+    let tip = if key.is_set() { tf!("Pometka — снимок: {}", "Pometka — screenshot: {}", key.label()) } else { "Pometka".into() };
     let tip: Vec<u16> = tip.encode_utf16().collect();
     let n = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..n].copy_from_slice(&tip[..n]);
@@ -196,16 +197,16 @@ unsafe fn show_menu(hwnd: HWND) {
         let text = if key.is_set() { format!("{text}\t{}", key.label()) } else { text.to_string() };
         let _ = AppendMenuW(menu, MF_STRING, id, &windows::core::HSTRING::from(text));
     };
-    item(ID_SHOT, "Снимок экрана", &s.hotkey);
-    item(ID_LAST, "Снимок прошлой области", &s.repeat);
-    item(ID_TEXT, "Скопировать текст или QR-код", &s.text);
-    item(ID_RECORD, "Записать область на видео", &s.record);
-    item(ID_SCREEN, "Записать весь экран на видео", &s.record_screen);
+    item(ID_SHOT, t!("Снимок экрана", "Take screenshot"), &s.hotkey);
+    item(ID_LAST, t!("Снимок прошлой области", "Screenshot of last area"), &s.repeat);
+    item(ID_TEXT, t!("Скопировать текст или QR-код", "Copy text or QR code"), &s.text);
+    item(ID_RECORD, t!("Записать область на видео", "Record area as video"), &s.record);
+    item(ID_SCREEN, t!("Записать весь экран на видео", "Record whole screen as video"), &s.record_screen);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Настройки…"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, w!("Проверить обновления"));
+    item(ID_SETTINGS, t!("Настройки…", "Settings…"), &Hotkey::default());
+    item(ID_UPDATE, t!("Проверить обновления", "Check for updates"), &Hotkey::default());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Выход"));
+    item(ID_EXIT, t!("Выход", "Exit"), &Hotkey::default());
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);

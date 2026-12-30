@@ -436,7 +436,7 @@ impl App {
     pub fn use_last_area(&mut self) {
         let Some(ov) = &self.overlay else { return };
         let Some((o, [x, y, w, h])) = self.persist.then(settings::load_area).flatten() else {
-            self.toast("Прошлой области ещё нет: она запоминается после копирования или сохранения");
+            self.toast(t!("Прошлой области ещё нет: она запоминается после копирования или сохранения", "No last area yet: it is remembered after you copy or save"));
             return;
         };
         // На Windows начало снимка сдвигается, если монитор добавили слева или сверху.
@@ -445,7 +445,7 @@ impl App {
         let r = Rect::from_min_size(pos2((x + dx) as f32, (y + dy) as f32), vec2(w as f32, h as f32));
         let r = r.intersect(Rect::from_min_size(Pos2::ZERO, self.image_size()));
         if r.width() < 4.0 || r.height() < 4.0 {
-            self.toast("Прошлая область не помещается на экранах");
+            self.toast(t!("Прошлая область не помещается на экранах", "The last area does not fit on the current screens"));
             return;
         }
         self.crop_draft = None;
@@ -471,8 +471,8 @@ impl App {
         self.set_color(c, false);
         let hex = hex(c);
         match copy_text(&hex) {
-            Ok(()) => self.toast(format!("Цвет {hex} скопирован и выбран для пометок")),
-            Err(e) => self.toast(format!("Цвет {hex} выбран, но не скопирован: {e}")),
+            Ok(()) => self.toast(tf!("Цвет {hex} скопирован и выбран для пометок", "Color {hex} copied and selected for annotations")),
+            Err(e) => self.toast(tf!("Цвет {hex} выбран, но не скопирован: {e}", "Color {hex} selected but not copied: {e}")),
         }
     }
 
@@ -500,7 +500,7 @@ impl App {
             let _ = tx.send(f(img));
         });
         self.reading = Some(rx);
-        self.toast("Распознаю текст…");
+        self.toast(t!("Распознаю текст…", "Recognizing text…"));
     }
 
     /// Текст и QR-коды из области — в буфер обмена.
@@ -515,7 +515,7 @@ impl App {
     /// Найти личные данные и закрыть их пикселями.
     pub fn hide_private(&mut self) {
         if self.overlay.is_some() && self.st.crop.is_none() {
-            self.toast("Сначала выделите область");
+            self.toast(t!("Сначала выделите область", "Select an area first"));
             return;
         }
         self.recognize(|img| Found::Private(crate::ocr::find_private(&img)));
@@ -560,23 +560,23 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(30));
                 return;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Found::Text(Err("Распознавание прервалось".into())),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Found::Text(Err(t!("Распознавание прервалось", "Recognition was interrupted").into())),
         };
         self.reading = None;
         match found {
             Found::Text(Err(e)) | Found::Private(Err(e)) => self.toast(e),
-            Found::Text(Ok(t)) if t.is_empty() => self.toast("Текст и QR-коды не найдены"),
+            Found::Text(Ok(t)) if t.is_empty() => self.toast(t!("Текст и QR-коды не найдены", "No text or QR codes found")),
             Found::Text(Ok(t)) => match copy_text(&t) {
                 Ok(()) => {
-                    self.toast(format!("Текст скопирован: {}", brief(&t)));
+                    self.toast(tf!("Текст скопирован: {}", "Text copied: {}", brief(&t)));
                     if self.opts.early_exit {
                         self.remember_area();
                         self.close_at = Some(Instant::now() + Duration::from_millis(1200));
                     }
                 }
-                Err(e) => self.toast(format!("Текст распознан, но не скопирован: {e}")),
+                Err(e) => self.toast(tf!("Текст распознан, но не скопирован: {e}", "Text recognized but not copied: {e}")),
             },
-            Found::Private(Ok(v)) if v.is_empty() => self.toast("Почта, телефоны, карты и ключи не найдены. Проверьте снимок сами"),
+            Found::Private(Ok(v)) if v.is_empty() => self.toast(t!("Почта, телефоны, карты и ключи не найдены. Проверьте снимок сами", "No emails, phone numbers, cards or keys found. Check the screenshot yourself")),
             Found::Private(Ok(v)) => {
                 let off = self.st.crop.map_or(Vec2::ZERO, |c| c.min.to_vec2());
                 let n = v.len();
@@ -589,7 +589,7 @@ impl App {
                     self.st.anns.push(a);
                 }
                 self.dirty = true;
-                self.toast(format!("Скрыто мест: {n}. Проверьте снимок: найтись могло не всё"));
+                self.toast(tf!("Скрыто мест: {n}. Проверьте снимок: найтись могло не всё", "Places hidden: {n}. Check the screenshot: some may have been missed"));
             }
         }
     }
@@ -903,7 +903,7 @@ impl App {
                 if self.overlay.is_some() {
                     self.area_picked();
                 } else {
-                    self.toast(format!("Обрезка {}×{} — Esc в режиме обрезки сбрасывает", c.width(), c.height()));
+                    self.toast(tf!("Обрезка {}×{} — Esc в режиме обрезки сбрасывает", "Cropped to {}×{} — press Esc in crop mode to reset", c.width(), c.height()));
                 }
             }
             return;
@@ -1095,11 +1095,11 @@ impl App {
         });
         match res {
             Ok(()) => {
-                self.toast(format!("Скопировано в буфер: {w}×{h}"));
+                self.toast(tf!("Скопировано в буфер: {w}×{h}", "Copied to clipboard: {w}×{h}"));
                 true
             }
             Err(e) => {
-                self.toast(format!("Не удалось скопировать: {e}"));
+                self.toast(tf!("Не удалось скопировать: {e}", "Could not copy: {e}"));
                 false
             }
         }
@@ -1122,11 +1122,11 @@ impl App {
         };
         match res {
             Ok(()) => {
-                self.toast(format!("Сохранено: {}", path.display()));
+                self.toast(tf!("Сохранено: {}", "Saved: {}", path.display()));
                 true
             }
             Err(e) => {
-                self.toast(format!("Ошибка сохранения: {e}"));
+                self.toast(tf!("Ошибка сохранения: {e}", "Could not save: {e}"));
                 false
             }
         }
@@ -1184,12 +1184,12 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() else {
+        let Some(p) = rfd::FileDialog::new().add_filter(t!("Изображения", "Images"), &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() else {
             return;
         };
         match image::open(&p) {
             Ok(img) => self.set_image(img.to_rgba8()),
-            Err(e) => self.toast(format!("Не открывается {}: {e}", p.display())),
+            Err(e) => self.toast(tf!("Не открывается {}: {e}", "Cannot open {}: {e}", p.display())),
         }
     }
 
@@ -1198,10 +1198,10 @@ impl App {
             Ok(img) => {
                 if let Some(rgba) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) {
                     self.set_image(rgba);
-                    self.toast("Картинка вставлена из буфера");
+                    self.toast(t!("Картинка вставлена из буфера", "Image pasted from clipboard"));
                 }
             }
-            Err(_) => self.toast("В буфере обмена нет картинки"),
+            Err(_) => self.toast(t!("В буфере обмена нет картинки", "No image in the clipboard")),
         }
     }
 
@@ -1257,7 +1257,7 @@ impl App {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
                     eprintln!("pometka: {e}");
-                    self.toast("Не удалось скопировать в буфер обмена");
+                    self.toast(t!("Не удалось скопировать в буфер обмена", "Could not copy to the clipboard"));
                 }
             }
             return;
@@ -1609,11 +1609,11 @@ impl App {
             if let Some(m) = ov.monitor_at(hp).or(ov.monitor_at(ov.cursor)) {
                 let sm = Rect::from_min_max(to_screen(m.min), to_screen(m.max));
                 painter.rect_stroke(sm.shrink(1.0), 0.0f32, Stroke::new(2.0f32, Color32::from_rgb(80, 160, 255)));
-                let last = if self.has_area { "  ·  L — прошлая область" } else { "" };
+                let last = if self.has_area { t!("  ·  L — прошлая область", "  ·  L — last area") } else { "" };
                 let hint = match self.opts.goal {
-                    Goal::Shot => format!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  O — текст  ·  V — видео  ·  Esc — выход"),
-                    Goal::Text => format!("Выделите текст или QR-код: он сразу попадёт в буфер обмена{last}  ·  Esc — выход"),
-                    Goal::Record => format!("Выделите область мышью  ·  клик — весь этот экран  ·  дальше звук и «Начать», до {} секунд{last}  ·  Esc — выход", crate::record::LIMIT),
+                    Goal::Shot => tf!("Выделите область мышью  ·  клик — весь этот монитор  ·  Ctrl+A — все экраны{last}  ·  O — текст  ·  V — видео  ·  Esc — выход", "Drag to select an area  ·  click — this whole monitor  ·  Ctrl+A — all screens{last}  ·  O — text  ·  V — video  ·  Esc — exit"),
+                    Goal::Text => tf!("Выделите текст или QR-код: он сразу попадёт в буфер обмена{last}  ·  Esc — выход", "Select text or a QR code: it goes straight to the clipboard{last}  ·  Esc — exit"),
+                    Goal::Record => tf!("Выделите область мышью  ·  клик — весь этот экран  ·  дальше звук и «Начать», до {} секунд{last}  ·  Esc — выход", "Drag to select an area  ·  click — this whole screen  ·  then sound and “Start”, up to {} seconds{last}  ·  Esc — exit", crate::record::LIMIT),
                 };
                 let g = painter.layout_no_wrap(hint, FontId::proportional(16.0), Color32::WHITE);
                 let r = Rect::from_center_size(sm.center(), g.size() + vec2(24.0, 16.0));
@@ -1715,7 +1715,7 @@ impl App {
     }
 
     fn tool_button(&mut self, ui: &mut egui::Ui, t: Tool) {
-        let label = if self.overlay.is_some() && t == Tool::Crop { "Область" } else if self.overlay.is_some() && t == Tool::Select { "Двигать" } else { t.label() };
+        let label = if self.overlay.is_some() && t == Tool::Crop { t!("Область", "Area") } else if self.overlay.is_some() && t == Tool::Select { t!("Двигать", "Move") } else { t.label() };
         if crate::toolicons::tool_button(ui, t, self.tool == t, &format!("{label} ({})", t.key())) {
             self.set_tool(t);
         }
@@ -1733,65 +1733,65 @@ impl App {
             }
         }
         let mut own = self.cur_color();
-        if ui.color_edit_button_srgba(&mut own).on_hover_text("Свой цвет. K — взять цвет под курсором").changed() {
+        if ui.color_edit_button_srgba(&mut own).on_hover_text(t!("Свой цвет. K — взять цвет под курсором", "Custom color. K — pick the color under the cursor")).changed() {
             self.set_color(own, true);
         }
         ui.separator();
         use crate::toolicons::{action_button, Action};
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (n, s, l) in [(0, Size::Small, "Тонкая"), (1, Size::Medium, "Средняя"), (2, Size::Large, "Толстая")] {
-            if action_button(ui, Action::Size(n), self.cur_size() == s, true, &format!("{l} линия, кегль текста — {} или колесо мыши", n + 1)) {
+        for (n, s, l) in [(0, Size::Small, t!("Тонкая", "Thin")), (1, Size::Medium, t!("Средняя", "Medium")), (2, Size::Large, t!("Толстая", "Thick"))] {
+            if action_button(ui, Action::Size(n), self.cur_size() == s, true, &tf!("{l} линия, кегль текста — {} или колесо мыши", "{l} line, text size — {} or mouse wheel", n + 1)) {
                 self.set_size(s);
             }
         }
-        if action_button(ui, Action::Fill, self.cur_fill(), true, "Заливка фигур — F") {
+        if action_button(ui, Action::Fill, self.cur_fill(), true, t!("Заливка фигур — F", "Fill shapes — F")) {
             self.toggle_fill();
         }
         ui.separator();
-        if action_button(ui, Action::Undo, false, !self.undo.is_empty(), "Отменить — Ctrl+Z") {
+        if action_button(ui, Action::Undo, false, !self.undo.is_empty(), t!("Отменить — Ctrl+Z", "Undo — Ctrl+Z")) {
             self.undo();
         }
-        if action_button(ui, Action::Redo, false, !self.redo.is_empty(), "Повторить — Ctrl+Y") {
+        if action_button(ui, Action::Redo, false, !self.redo.is_empty(), t!("Повторить — Ctrl+Y", "Redo — Ctrl+Y")) {
             self.redo();
         }
         ui.separator();
         let free = !self.busy();
-        if action_button(ui, Action::Text, false, free, "Скопировать текст и QR-коды из области — O") {
+        if action_button(ui, Action::Text, false, free, t!("Скопировать текст и QR-коды из области — O", "Copy text and QR codes from the area — O")) {
             self.read_text();
         }
-        if action_button(ui, Action::Hide, false, free, "Скрыть почту, телефоны, карты и ключи — H") {
+        if action_button(ui, Action::Hide, false, free, t!("Скрыть почту, телефоны, карты и ключи — H", "Hide emails, phone numbers, cards and keys — H")) {
             self.hide_private();
         }
         if let Some(screen) = self.crop_screen() {
             let whole = self.st.crop == Some(screen);
-            let tip = if whole && self.before_screen.is_some() { "Вернуть прежнюю область — W" } else { "Выделить весь этот экран — W" };
+            let tip = if whole && self.before_screen.is_some() { t!("Вернуть прежнюю область — W", "Restore the previous area — W") } else { t!("Выделить весь этот экран — W", "Select this whole screen — W") };
             if action_button(ui, Action::Screen, whole, !whole || self.before_screen.is_some(), tip) {
                 self.whole_screen();
             }
         }
-        if self.overlay.is_some() && action_button(ui, Action::Record, false, true, &format!("Записать область на видео, до {} секунд — V", crate::record::LIMIT)) {
+        if self.overlay.is_some() && action_button(ui, Action::Record, false, true, &tf!("Записать область на видео, до {} секунд — V", "Record the area as video, up to {} seconds — V", crate::record::LIMIT)) {
             self.record();
         }
         ui.separator();
-        if action_button(ui, Action::Copy, false, true, "Копировать — Ctrl+C, Enter копирует и закрывает") {
+        if action_button(ui, Action::Copy, false, true, t!("Копировать — Ctrl+C, Enter копирует и закрывает", "Copy — Ctrl+C, Enter copies and closes")) {
             self.ui_copy(ctx, false);
         }
         let to = match &self.opts.output {
-            Some(_) => "Сохранить — Ctrl+S".into(),
-            None => format!("Сохранить в {} — Ctrl+S", self.settings.folder().display()),
+            Some(_) => t!("Сохранить — Ctrl+S", "Save — Ctrl+S").into(),
+            None => tf!("Сохранить в {} — Ctrl+S", "Save to {} — Ctrl+S", self.settings.folder().display()),
         };
         if action_button(ui, Action::Save, false, true, &to) {
             self.ui_quick_save(ctx);
         }
-        if action_button(ui, Action::SaveAs, false, true, "Сохранить как… — Ctrl+Shift+S") {
+        if action_button(ui, Action::SaveAs, false, true, t!("Сохранить как… — Ctrl+Shift+S", "Save as… — Ctrl+Shift+S")) {
             self.ui_save_as(ctx);
         }
-        if action_button(ui, Action::Open, false, true, "Открыть картинку — Ctrl+O; Ctrl+V — вставить из буфера") {
+        if action_button(ui, Action::Open, false, true, t!("Открыть картинку — Ctrl+O; Ctrl+V — вставить из буфера", "Open an image — Ctrl+O; Ctrl+V — paste from clipboard")) {
             self.open_dialog();
         }
-        if self.overlay.is_none() && action_button(ui, Action::Settings, false, true, "Настройки: папка, имя файла, горячие клавиши") {
+        if self.overlay.is_none() && action_button(ui, Action::Settings, false, true, t!("Настройки: папка, имя файла, горячие клавиши", "Settings: folder, file name, hotkeys")) {
             if let Err(e) = settings::open_window() {
-                self.toast(format!("Не открываются настройки: {e}"));
+                self.toast(tf!("Не открываются настройки: {e}", "Cannot open settings: {e}"));
             }
         }
     }

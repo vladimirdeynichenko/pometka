@@ -3055,7 +3055,7 @@ checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "pometka"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3077,6 +3077,7 @@ dependencies = [
  "rqrr",
  "serde_json",
  "sha2",
+ "sys-locale",
  "tiny-skia",
  "tray-icon",
  "wayland-client",
@@ -3761,6 +3762,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

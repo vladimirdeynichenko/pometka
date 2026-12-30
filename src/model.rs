@@ -50,18 +50,18 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Select => "Выбор",
-            Tool::Crop => "Обрезка",
-            Tool::Brush => "Кисть",
-            Tool::Line => "Линия",
-            Tool::Arrow => "Стрелка",
-            Tool::Rect => "Рамка",
-            Tool::Ellipse => "Эллипс",
-            Tool::Text => "Текст",
-            Tool::Marker => "Номер",
-            Tool::Highlight => "Маркер",
-            Tool::Blur => "Размытие",
-            Tool::Pixelate => "Пиксели",
+            Tool::Select => t!("Выбор", "Select"),
+            Tool::Crop => t!("Обрезка", "Crop"),
+            Tool::Brush => t!("Кисть", "Brush"),
+            Tool::Line => t!("Линия", "Line"),
+            Tool::Arrow => t!("Стрелка", "Arrow"),
+            Tool::Rect => t!("Рамка", "Rectangle"),
+            Tool::Ellipse => t!("Эллипс", "Ellipse"),
+            Tool::Text => t!("Текст", "Text"),
+            Tool::Marker => t!("Номер", "Number"),
+            Tool::Highlight => t!("Маркер", "Highlighter"),
+            Tool::Blur => t!("Размытие", "Blur"),
+            Tool::Pixelate => t!("Пиксели", "Pixelate"),
         }
     }
 
