@@ -3,6 +3,7 @@ python3 scripts/check-update.py dist/файл-выпуска [программа
 Windows: ставит Setup.exe и обновляет установленную копию; Mac: файл .dmg и Pometka.app; Linux: архив и программа."""
 import hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, time
 
+sys.stdout.reconfigure(encoding="utf-8")  # консоль Windows на GitHub не знает кириллицы
 asset = pathlib.Path(sys.argv[1]).resolve()
 d = pathlib.Path(tempfile.mkdtemp())
 shutil.copy(asset, d / asset.name)
