@@ -13,11 +13,17 @@ try:
     time.sleep(4)
     assert p.poll() is None and not list(d.glob("video/*")), "до «Начать» программа вышла или создала файл"
     # Красная рамка снаружи области: точка чуть левее её края (BMP, 24 или 32 бита, нижняя строка первой).
-    subprocess.run(["screencapture", "-x", "-t", "bmp", "-R", "97,200,3,3", str(d / "p.bmp")], check=True)
-    bmp = (d / "p.bmp").read_bytes()
-    b, g, r = bmp[int.from_bytes(bmp[10:14], "little"):][:3]
-    print("цвет рамки:", r, g, b)
-    assert r > 150 and g < 110 and b < 110, "нет рамки вокруг области"
+    # Первый запуск на машине GitHub бывает медленным, поэтому рамку ждём.
+    for _ in range(15):
+        subprocess.run(["screencapture", "-x", "-t", "bmp", "-R", "97,200,3,3", str(d / "p.bmp")], check=True)
+        bmp = (d / "p.bmp").read_bytes()
+        b, g, r = bmp[int.from_bytes(bmp[10:14], "little"):][:3]
+        print("цвет рамки:", r, g, b)
+        framed = r > 150 and g < 110 and b < 110
+        if framed:
+            break
+        time.sleep(1)
+    assert framed, "нет рамки вокруг области"
     stop.touch()
     time.sleep(8)
     assert p.poll() is None, "программа вышла во время записи"
